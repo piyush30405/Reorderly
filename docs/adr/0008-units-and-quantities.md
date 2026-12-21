@@ -44,9 +44,17 @@ which units may be fractional.
 ### Why validation must happen before the database
 
 PostgreSQL **does not reject** extra decimal places in `NUMERIC(12,3)`; it rounds them
-silently, so `1.2345` is stored as `1.235`. Relying on the column type would therefore
-change user-entered quantities without any error. The backend validator rejects such
-values **before** they reach the database.
+silently, so `1.2345` is stored as `1.235` (verified on PostgreSQL 17.12). Relying on the
+column type would therefore change user-entered quantities without any error. The backend
+validator rejects such values **before** they reach the database.
+
+The database cannot add this protection while the column is `NUMERIC(12,3)`: the value is
+converted to the column type before any CHECK constraint runs. ADR 0007 proposes a domain
+over unscaled `numeric` for prices. The same technique for quantities would replace the
+`NUMERIC(12,3)` type that decision A3 fixes, so it is **not** proposed here. The backend
+validator is the guard against silent rounding of quantities. The CHECK backstop below
+still catches fractional values in whole-number units, because those survive the
+conversion to 3 decimal places (for example `1.5` in `PIECE`).
 
 ### Database backstop
 

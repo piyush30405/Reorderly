@@ -47,29 +47,121 @@ inconsistent (section 2.2 versus 2.3).
   `type`, `iss` and `aud`, then loads the user by `sub`. A missing or inactive user gives
   401; authorisation uses the **database** role, not the role claim. That claim is
   informational, for the UI.
+- **Sessions are refresh-token families.** Each login creates one row in
+  `refresh_token_families`: owner (`user_id`), absolute expiry (`expires_at`, login +
+  7 days, never extended by rotation), and `revoked_at`/`revoked_reason`. Each refresh
+  token belongs to one family.
 - **Refresh token:** an opaque random value (256 bits from `secrets.token_urlsafe`), not a
-  JWT. Only its SHA-256 hash is stored, in `refresh_tokens`, together with a `family_id`
-  shared by every token descended from one login. Lifetime **7 days** from login; rotation
-  does not extend the family beyond that (absolute session lifetime).
+  JWT. Only its SHA-256 hash is stored, in `refresh_tokens` (`family_id`, `token_hash`,
+  `used_at`).
+- **A refresh token is valid only if all of these hold:** its `used_at` is null; its
+  family is not revoked and not expired; and the family's user exists and is active.
+  Revoking a family therefore invalidates every token in it at once, including tokens
+  issued moments earlier.
 - **Cookie:** name `reorderly_refresh`, `HttpOnly`, `Secure`, `SameSite=Strict`,
   `Path=/api/v1/auth`. Browsers treat `http://localhost` as a secure context, so `Secure`
   works in local development.
-- **Rotation and replay detection (A9):** `/auth/refresh` locks the presented token's row
-  (`SELECT … FOR UPDATE`) and then:
-  - **active:** marks it used, issues a new token in the same family, and returns a new
-    access token;
-  - **already used:** this is a replay, so every token in the family is revoked, an
-    `auth.refresh_reuse_detected` audit event is written, and 401 is returned;
-  - **expired, revoked or unknown, or the user is inactive:** 401.
-
-  The row lock makes two simultaneous refreshes with the same token resolve
-  deterministically: one wins, and the other is treated as a replay.
-- **Logout:** revokes the presented token's whole family and clears the cookie.
-  Idempotent (204 even if already logged out).
 - **CSRF:** only `/auth/refresh` and `/auth/logout` read the cookie. They require
-  `SameSite=Strict` and an `Origin` header listed in `CORS_ORIGINS`; other origins get 403.
-  Every other endpoint authenticates with the bearer header, which browsers never attach
-  automatically.
+  `SameSite=Strict` and an `Origin` header listed in `CORS_ORIGINS`; other origins get 403
+  `origin_not_allowed` and nothing is changed. Every other endpoint authenticates with the
+  bearer header, which browsers never attach automatically.
+
+### Refresh: transaction and locking (A9)
+
+Every operation that changes a session takes the **family row lock first**: refresh,
+replay revocation, logout, and user deactivation or password reset. All changes to one
+session are therefore serialised. `POST /auth/refresh` runs in **one database transaction**
+(PostgreSQL's default READ COMMITTED isolation, with `SET LOCAL lock_timeout = '5s'`):
+
+1. Check `Origin`. Read the cookie; if it is missing, return 401 `invalid_refresh_token`.
+2. Hash the token and look it up **without a lock**
+   (`SELECT id, family_id FROM refresh_tokens WHERE token_hash = :hash`). If it is not
+   found, return 401; there is nothing to lock or audit.
+3. **Lock the family:** `SELECT … FROM refresh_token_families WHERE id = :family_id FOR UPDATE`.
+   A concurrent request presenting any token of the same family waits here until this
+   transaction commits or rolls back.
+4. **Re-read the token's state after acquiring the lock**
+   (`SELECT used_at FROM refresh_tokens WHERE id = :id`), so the decision is based on
+   whatever an earlier holder of the lock committed. Read the user's `is_active`.
+5. Decide:
+
+   | State after the lock | Changes (same transaction) | Response |
+   |---|---|---|
+   | Family revoked or expired | none | 401 `invalid_refresh_token` |
+   | User missing or inactive | family revoked (`user_inactive`) | 401 `invalid_refresh_token` |
+   | Token already used (**replay**) | family revoked (`replay_detected`) **and** audit `auth.refresh_reuse_detected` | 401 `invalid_refresh_token` |
+   | Token unused | `UPDATE refresh_tokens SET used_at = now() WHERE id = :id AND used_at IS NULL` (must affect exactly 1 row, else abort), then insert the new token in the same family | 200, new access token, `Set-Cookie` with the new refresh token |
+
+6. **Commit, then respond.** In the replay case the service commits the revocation and the
+   audit row *before* returning 401: an error response does not roll back the security
+   action. If the commit fails, nothing is changed and the response is 500. If the lock
+   is not obtained within 5 s, the response is 503 `service_unavailable` (with
+   `Retry-After`) and nothing is changed.
+
+**Guarantees:**
+- **Two concurrent refreshes with the same token cannot both succeed.** The second request
+  blocks in step 3 until the first commits, then sees `used_at` set in step 4 and takes
+  the replay path. That revokes the family, which also invalidates the token the first
+  request just issued.
+- **Single-use holds even without the lock.** The conditional `UPDATE … WHERE used_at IS
+  NULL` with its exactly-one-row check is a second guard.
+- **Replay detection, family revocation and the audit row are atomic:** they are written
+  in one transaction, so either all are recorded or none are.
+- **No lost revocations.** A replay of an *older* token of the same family locks the same
+  family row, so it cannot interleave with a concurrent rotation. Deactivating a user
+  revokes their families through the same lock, so a refresh racing a deactivation either
+  completes first (and its new token is then revoked) or sees the revocation.
+- **No deadlocks.** A refresh holds only its one family lock and takes no other row lock.
+  Bulk revocation of a user's families (deactivation, password reset) locks them in `id`
+  order.
+
+**Success is not audited.** Successful refreshes happen every 15 minutes per active session
+and would flood the log. Login, logout, replay detection and revocations are audited.
+
+### Lost refresh response
+
+Refresh tokens stay **strictly single-use, with no grace period.** A grace period would need
+your explicit approval and is not proposed.
+
+| What happens | Effect |
+|---|---|
+| The backend rotates successfully, but the browser never processes the response (connection dropped, tab closed mid-request). The cookie still holds the old token, and the next refresh presents it. | Classified as a **replay**: the family is revoked, an `auth.refresh_reuse_detected` audit event is written, and the response is 401. The frontend clears its in-memory session and goes to `/login` with "Your session ended. Please sign in again." |
+| The browser processes the `Set-Cookie` header but loses the response body. | The cookie already holds the new token, so the next refresh succeeds normally. |
+
+- **Not distinguishable from theft.** The server cannot tell a lost response from a stolen
+  token, so `auth.refresh_reuse_detected` is documented as meaning "possible token theft
+  *or* a lost refresh response". The audit row records the client IP and User-Agent for
+  triage.
+- **The frontend reduces how often this happens:**
+  - an in-flight refresh is never aborted (no `AbortSignal`, not cancelled on navigation
+    or unmount);
+  - refreshes are serialised within a tab (one shared promise) and across tabs (the Web
+    Locks API, `navigator.locks.request("reorderly-auth-refresh", …)`), so two tabs never
+    race with the same cookie;
+  - a refresh that fails with a network error is **not retried automatically**; the next
+    action that needs authentication makes at most one new attempt.
+
+### Logout
+
+`POST /auth/logout` needs no bearer token, so it works after the access token has expired,
+and it is **idempotent**. Except when the `Origin` check fails, it **always** returns 204
+and clears the cookie with a `Set-Cookie` that repeats the original attributes
+(`reorderly_refresh=; Max-Age=0; Path=/api/v1/auth; HttpOnly; Secure; SameSite=Strict`).
+A cookie is only deleted when the attributes match.
+
+| Refresh cookie presented | Database change (under the family lock) | Audit | Response |
+|---|---|---|---|
+| Valid (unused token, active family) | family revoked (`logout`) | `auth.logout` | 204, cookie cleared |
+| Already-used token, family still active | family revoked (`logout`) | `auth.logout` with `token_state: "used"` | 204, cookie cleared |
+| Token in an expired family | none | none | 204, cookie cleared |
+| Token in a revoked family | none | none | 204, cookie cleared |
+| Unknown token | none | none | 204, cookie cleared |
+| No cookie | none | none | 204, cookie cleared |
+| Any, with a disallowed `Origin` | none | none | 403 `origin_not_allowed`, cookie untouched |
+
+Revoking on a used token is deliberate: the user asked to end the session, and ending it
+is always safe. The frontend clears its in-memory token and cached data and goes to
+`/login` **whatever** the response, including a network error.
 
 ### Passwords
 
@@ -90,42 +182,103 @@ inconsistent (section 2.2 versus 2.3).
   email-and-IP's failures; rows older than the window are deleted as new failures are
   recorded.
 
-### Owner bootstrap (A10)
+### Owner bootstrap and first login (A10)
 
-- `docker compose exec backend python -m app.modules.auth.cli create-owner --email … --name …`.
-  The password is read from an interactive prompt (entered twice) or, for scripted setups,
-  from **standard input** (`--password-stdin`). It is never a command-line argument, so it
-  cannot appear in shell history or process lists.
-- **Idempotent:** if any active `OWNER` already exists, the command makes no changes,
-  prints "An active owner already exists; nothing to do" and exits successfully. It never
-  modifies or resets an existing account.
-- **Concurrency-safe:** the check-and-insert runs in one transaction holding a PostgreSQL
-  advisory lock, so two simultaneous runs cannot both create an owner.
-- There is no self-registration and no default account or password anywhere.
+**Prerequisites:**
+1. The stack is running (`docker compose up`).
+2. The database is reachable and at the latest migration (the backend applies migrations
+   on start; `GET /api/v1/health/ready` returns 200).
+
+The command checks both itself and exits without changes if either is unmet.
+
+**Command:** `docker compose exec backend python -m app.modules.auth.cli create-owner
+--email <email> --name "<full name>"`.
+- The password is entered at an interactive prompt (twice). For scripted setups it is
+  read from standard input with `--password-stdin`. It is never accepted as an argument,
+  so it cannot appear in shell history or process lists.
+- The same email normalisation and password rules as the API apply.
+
+**Behaviour and exit codes:**
+
+| Situation | Effect | Exit code |
+|---|---|---|
+| No active `OWNER` exists | Owner created; audit `auth.owner_bootstrapped` (no actor) | 0 |
+| An active `OWNER` already exists | **No changes.** Prints "An active owner already exists; nothing to do." No existing account or password is touched | 0 |
+| Invalid input (email format, empty name, password length, the two entries differ) | No changes | 1 |
+| Database unreachable or not at the latest migration | No changes; prints what to run | 2 |
+
+**Concurrency:** the check and the insert run in one transaction holding a PostgreSQL
+transaction-level advisory lock (`pg_advisory_xact_lock`), so simultaneous runs cannot both
+create an owner. There is no self-registration and no default account or password anywhere.
+
+**First login:**
+1. Open `http://localhost:5173`. Unauthenticated visitors are sent to `/login`.
+2. Sign in with the owner's email and password. The app opens on Overview.
+3. Create staff accounts under **Settings → Users**.
+
+The login page shows static help pointing to the README's "First-time setup" section. No
+public endpoint reveals whether an owner exists.
+
+### Operator password recovery: `reset-password`
+
+*Approved in principle by the project owner on 2026-12-21, with the safeguards below;
+remains a proposed implementation detail until the final specification review.*
+
+An emergency command for when a user, typically the only owner, cannot sign in. It is
+**not** exposed through the API. Running it requires shell access to the backend
+container, which already implies full control of the deployment.
+
+**Command:** `docker compose exec backend python -m app.modules.auth.cli reset-password
+--email <existing user's email>`
+
+**Safeguards:**
+
+| Requirement | How it is met |
+|---|---|
+| Explicit identification of an existing user | `--email` is required, with no default and no wildcard. It is normalised like logins. If no user has that email, the command exits 1 with no changes. It never falls back to "the owner" or to any other account. |
+| Explicit confirmation before executing | The command prints the target account (name, email, role, active status), then asks the operator to **type the email address again** to confirm. Any mismatch, or an empty answer, aborts with exit 1 and no changes. In non-interactive mode (`--password-stdin`) there is no prompt, so confirmation must be given with `--confirm <same email>`; without it, or if it differs, the command exits 1. |
+| Password only via prompt or standard input | Interactive: a hidden prompt, entered twice. Scripted: `--password-stdin`. There is no password option, so it cannot appear in shell history or process lists. The API's password rules apply (12–128 characters). |
+| Revoke all sessions | In the same transaction, every non-revoked `refresh_token_families` row of the user is revoked with reason `password_reset`, taking the locks in `id` order. No session can be refreshed afterwards. An access token already issued stays valid until it expires (at most 15 minutes), because A8 re-checks the user's status and role, not sessions. |
+| Record an audit event | `auth.operator_password_reset` (no actor, `entity_type=user`, `entity_id` = the user, `new_values {"via": "cli", "sessions_revoked": n}`), written in the same transaction. No password or hash is recorded. |
+| Never create users, never create another owner, never change roles | The command only updates `password_hash` and `updated_at` and revokes sessions. It does not insert users, and it never writes `role`, `is_active`, `email` or `full_name`. An inactive account stays inactive; the command prints a warning that it was not reactivated. |
+
+**Other behaviour:**
+- **Atomic:** the update, revocations and audit row commit together; on any failure
+  nothing changes.
+- **Concurrency:** the user row is locked (`SELECT … FOR UPDATE`).
+- **Lockout:** that email's failed-login records are cleared, so a rate limit does not
+  block the user from signing in with the new password immediately.
+- **Exit codes:**
+  - 0: password reset;
+  - 1: unknown user, invalid password, confirmation missing or mismatched, or aborted;
+  - 2: database unreachable or not at the latest migration.
 
 ### User management
 
 - Emails are trimmed and lower-cased; uniqueness is enforced on the normalised value.
 - Owners create users, edit name and role, deactivate and reactivate users, and reset
-  passwords. Deactivation and password reset revoke all of that user's refresh tokens.
+  passwords. Deactivation and password reset revoke all of that user's sessions (families),
+  taking each family lock in `id` order.
 - **Last-owner protection:** an owner cannot deactivate or demote themselves, and no
   change may leave the store without an active owner. Both are checked inside the same
-  transaction as the change, under a lock.
+  transaction as the change, under a lock on the `users` rows involved.
 - Users are never deleted. Deactivation is the only removal, matching A12.
 
 ### Audit (A11)
 
 `audit_logs` rows are written in the **same transaction** as the change they describe,
 and the application never updates or deletes them. Passwords, password hashes and tokens
-are never recorded.
+are never recorded. Authentication events record the client IP and User-Agent in
+`new_values`.
 
 | Area | Actions |
 |---|---|
-| Authentication | `auth.login_succeeded`, `auth.login_failed`, `auth.login_rate_limited`, `auth.logout`, `auth.refresh_reuse_detected`, `auth.owner_bootstrapped` |
+| Authentication | `auth.login_succeeded`, `auth.login_failed`, `auth.login_rate_limited`, `auth.logout`, `auth.refresh_reuse_detected`, `auth.owner_bootstrapped`, `auth.operator_password_reset` |
 | User management | `user.created`, `user.updated` (name/role), `user.deactivated`, `user.reactivated`, `user.password_reset` |
 | Catalogue | `category.created`, `category.updated`, `product.created`, `product.updated`, `product.deactivated`, `product.reactivated` |
 
-Updates store only the changed fields in `old_values`/`new_values`.
+Updates store only the changed fields in `old_values`/`new_values`. A request that changes
+nothing (for example deactivating an already inactive product) writes no audit row.
 
 ### Permission matrix (backend-enforced)
 
@@ -137,8 +290,21 @@ Updates store only the changed fields in `old_values`/`new_values`.
 | Create/edit/deactivate/reactivate products | ✅ | ❌ |
 | Create/edit categories and expiry warning windows | ✅ | ❌ |
 | Manage users | ✅ | ❌ |
-| View store settings | ✅ | ✅ |
+| Read store settings via `GET /settings/store` (timezone, currency, locale) | ✅ | ✅ |
+| Use the Settings management interface (`/settings`: Users, Categories, Store) | ✅ | ❌ |
+| Change store timezone or currency | — | — |
 | Approve batch overrides (Phase 4) | ✅ | ❌ |
+
+**Store settings versus the Settings interface:**
+- `GET /settings/store` is a **read-only API** that every page needs to format times and
+  money, so both roles can call it. It exposes no secrets.
+- The **Settings interface** is an owner-only page for user, category and store
+  management.
+- Timezone and currency are **deployment configuration** (ADR 0007). No API changes them in
+  Phase 2; the Store section only displays them.
+- If staff open `/settings` directly, they see a "You don't have access to this page"
+  screen and no owner-only API is called. The backend would reject those calls with 403
+  anyway.
 
 Each route declares its roles with a `require_roles(...)` dependency, and a parametrised
 test checks every route against anonymous, staff and owner callers.
@@ -155,7 +321,12 @@ test checks every route against anonymous, staff and owner callers.
 ## Consequences
 
 - New dependencies: `PyJWT` and `argon2-cffi`.
-- New tables beyond the SRS entity list: `refresh_tokens` and `login_attempts`.
+- New tables beyond the SRS entity list: `refresh_token_families`, `refresh_tokens` and
+  `login_attempts`.
 - An access token stays usable for at most 15 minutes after logout. Because every
   request re-checks the user in the database (A8), deactivation and role changes take
   effect immediately.
+- With strictly single-use refresh tokens and no grace period, a lost refresh response ends
+  the session and the user must sign in again. This is the accepted security trade-off.
+- Recovery from a lost owner password needs shell access to the backend container
+  (`reset-password`). There is deliberately no remote recovery path in Phase 2.
