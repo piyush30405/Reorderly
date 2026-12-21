@@ -1,6 +1,7 @@
 """Alembic migration environment (async SQLAlchemy, psycopg 3)."""
 
 import asyncio
+import concurrent.futures
 from logging.config import fileConfig
 
 from sqlalchemy import pool
@@ -59,12 +60,32 @@ async def run_migrations_online() -> None:
     engine = create_async_engine(
         _database_url(), poolclass=pool.NullPool, connect_args={"connect_timeout": 5}
     )
-    async with engine.connect() as connection:
-        await connection.run_sync(_run_sync_migrations)
-    await engine.dispose()
+    try:
+        async with engine.connect() as connection:
+            await connection.run_sync(_run_sync_migrations)
+    finally:
+        # Release the engine on every path, including a failed migration.
+        await engine.dispose()
+
+
+def _run_online() -> None:
+    """Run the async migration whether or not this thread already has a running loop.
+
+    The Alembic CLI has no loop, so asyncio.run() is used directly. A synchronous caller
+    inside a running loop (for example an async test or fixture calling the command API)
+    cannot use asyncio.run() in its thread, so the migration runs on a fresh loop in a
+    worker thread and this call blocks until it finishes, like any synchronous command.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(run_migrations_online())
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(lambda: asyncio.run(run_migrations_online())).result()
 
 
 if context.is_offline_mode():
     run_migrations_offline()
 else:
-    asyncio.run(run_migrations_online())
+    _run_online()

@@ -119,9 +119,9 @@ docker compose run --rm frontend npm run lint
 docker compose run --rm frontend npm run typecheck
 ```
 
-Backend tests use a separate `reorderly_test` database, created automatically the first
-time the database volume is initialised. If your volume predates that, recreate it with
-`docker compose down -v` (this deletes local development data).
+Backend tests use a separate `reorderly_test` database. It is created when the database
+volume is first initialised, and the test suite also creates it on demand if it is
+missing (for example on a volume created earlier), so no volume reset is needed.
 
 ## Database migrations
 

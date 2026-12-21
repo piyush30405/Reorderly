@@ -20,8 +20,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        yield
-        await app.state.database.dispose()
+        try:
+            yield
+        finally:
+            # Dispose on every shutdown path, including one that exits via an exception.
+            await app.state.database.dispose()
 
     app = FastAPI(
         title=f"{settings.app_name} API",

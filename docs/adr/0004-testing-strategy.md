@@ -54,5 +54,8 @@ business tables exist, and multi-connection tests for concurrent checkout.
 
 - Backend tests require Docker (or another reachable PostgreSQL with a `_test` database).
 - Tests exercise the same driver, SQL dialect and migrations as production.
-- Existing Compose volumes created before this script existed will not have
-  `reorderly_test`; recreate the volume (`docker compose down -v`) or create it manually.
+- *(Amended during PR #1 review.)* The init script only runs when the volume is first
+  created, so older volumes (or a renamed `POSTGRES_DB`) lack the test database. The test
+  session therefore creates it on demand (`ensure_test_database_exists` in
+  `tests/conftest.py`): only names ending in `_test`, never dropping anything. No volume
+  reset is needed.

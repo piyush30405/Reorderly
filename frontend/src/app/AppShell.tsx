@@ -74,9 +74,12 @@ export function AppShell() {
       {/* Mobile navigation drawer */}
       {mobileNavOpen ? (
         <div className="fixed inset-0 z-40 md:hidden">
-          <button
-            type="button"
-            aria-label="Close navigation"
+          {/* Click-outside convenience for pointer users. It is hidden from assistive
+              technology and the tab order: the header toggle is the single accessible
+              close control, so screen readers do not hear two "Close navigation" buttons. */}
+          <div
+            aria-hidden="true"
+            data-drawer-backdrop=""
             className="absolute inset-0 bg-black/40"
             onClick={() => setMobileNavOpen(false)}
           />

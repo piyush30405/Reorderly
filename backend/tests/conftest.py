@@ -15,7 +15,10 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.pool import NullPool
 
 from alembic import command
 from app.core.config import Settings
@@ -49,6 +52,33 @@ def _test_database_url() -> URL:
     return url
 
 
+def ensure_test_database_exists(url: URL) -> None:
+    """Create ``url.database`` on its server if it does not exist yet.
+
+    The Compose init script creates the test database only when the PostgreSQL volume is
+    first initialised, so volumes created before it (or after renaming POSTGRES_DB) lack
+    it. Only databases named ``*_test`` are ever created; nothing is ever dropped.
+    """
+    name = url.database or ""
+    if not name.endswith("_test"):
+        raise ValueError(f"Refusing to create database {name!r}: name must end in '_test'.")
+    # CREATE DATABASE cannot run inside a transaction, and must be issued from another
+    # database on the same server: use the standard "postgres" maintenance database.
+    admin = create_engine(
+        url.set(database="postgres"), isolation_level="AUTOCOMMIT", poolclass=NullPool
+    )
+    try:
+        with admin.connect() as conn:
+            exists = conn.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": name}
+            ).scalar()
+            if exists is None:
+                quoted = conn.dialect.identifier_preparer.quote(name)
+                conn.execute(text(f"CREATE DATABASE {quoted}"))
+    finally:
+        admin.dispose()
+
+
 def settings_for(url: URL, **overrides: Any) -> Settings:
     """Settings pointing at ``url``, passed as separate parts (like production config)."""
     values: dict[str, Any] = {
@@ -71,7 +101,16 @@ def run_alembic(database_url: URL, action: str, target: str) -> None:
 
 @pytest.fixture(scope="session")
 def test_database_url() -> URL:
-    return _test_database_url()
+    url = _test_database_url()
+    try:
+        ensure_test_database_exists(url)
+    except SQLAlchemyError as exc:
+        pytest.exit(
+            f"Could not find or create test database {url.database!r}: "
+            f"{type(exc).__name__}. Is the db service running?",
+            returncode=2,
+        )
+    return url
 
 
 @pytest.fixture(scope="session", autouse=True)

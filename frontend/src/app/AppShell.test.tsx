@@ -80,4 +80,38 @@ describe("AppShell navigation", () => {
 
     expect(screen.getByRole("heading", { level: 1, name: "Page not found" })).toBeInTheDocument();
   });
+
+  it("exposes exactly one accessible close control while the mobile drawer is open", async () => {
+    const user = userEvent.setup();
+    renderAt("/");
+
+    await user.click(screen.getByRole("button", { name: "Open navigation" }));
+
+    // Regression: the backdrop must not add a second button with the same name.
+    const closeButtons = screen.getAllByRole("button", { name: "Close navigation" });
+    expect(closeButtons).toHaveLength(1);
+    expect(closeButtons[0]).toHaveAttribute("aria-expanded", "true");
+
+    await user.click(closeButtons[0]);
+
+    expect(screen.queryByRole("button", { name: "Close navigation" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open navigation" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  });
+
+  it("still closes the mobile drawer when the backdrop is clicked", async () => {
+    const user = userEvent.setup();
+    const { container } = renderAt("/");
+
+    await user.click(screen.getByRole("button", { name: "Open navigation" }));
+    const backdrop = container.querySelector("[data-drawer-backdrop]");
+    expect(backdrop).not.toBeNull();
+    expect(backdrop).toHaveAttribute("aria-hidden", "true");
+
+    await user.click(backdrop as Element);
+
+    expect(screen.getByRole("button", { name: "Open navigation" })).toBeInTheDocument();
+  });
 });
