@@ -22,7 +22,7 @@ class Database:
 
     def __init__(self, settings: Settings) -> None:
         self.engine: AsyncEngine = create_async_engine(
-            settings.database_url,
+            settings.sqlalchemy_database_url,
             echo=settings.database_echo,
             pool_size=settings.database_pool_size,
             pool_pre_ping=True,

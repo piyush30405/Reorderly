@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { fetchReadiness, type Readiness } from "@/features/system/api";
+import { ApiError, INVALID_RESPONSE_CODE } from "@/lib/api-client";
 
 export const READINESS_QUERY_KEY = ["system", "readiness"] as const;
 const POLL_INTERVAL_MS = 15_000;
@@ -52,6 +53,13 @@ export function useBackendHealth(): BackendHealth {
     return { state: "checking", label: "Checking backend…", detail: "Contacting the API." };
   }
   if (query.isError) {
+    if (query.error instanceof ApiError && query.error.code === INVALID_RESPONSE_CODE) {
+      return {
+        state: "offline",
+        label: "Unexpected backend response",
+        detail: "The health endpoint returned a response the app could not understand.",
+      };
+    }
     return {
       state: "offline",
       label: "Backend unreachable",

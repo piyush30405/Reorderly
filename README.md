@@ -48,7 +48,7 @@ Prerequisites: Docker Desktop (with Compose v2). Nothing else needs to be instal
 locally; Python and Node run inside containers.
 
 ```bash
-cp .env.example .env          # optional: every value has a development default
+cp .env.example .env          # optional: .env.example matches the built-in defaults
 docker compose up --build     # db, backend (runs migrations) and frontend
 ```
 
@@ -57,9 +57,40 @@ docker compose up --build     # db, backend (runs migrations) and frontend
 | Web app | http://localhost:5173 |
 | API | http://localhost:8000/api/v1 |
 | API docs (Swagger UI) | http://localhost:8000/api/v1/docs |
-| PostgreSQL (from the host) | `localhost:5433`, database `reorderly` |
+| PostgreSQL (from the host) | `127.0.0.1:5433`, database `reorderly`, user `reorderly` |
+
+All published ports bind to `127.0.0.1`, so the services are reachable from this machine
+only, not from other devices on your network. Containers still talk to each other by
+service name (`db`, `backend`).
 
 The app header shows live backend status, read from the readiness endpoint.
+
+### Changing database credentials
+
+PostgreSQL stores `POSTGRES_USER` and `POSTGRES_PASSWORD` **only when the `pgdata` volume
+is first created**. Editing them in `.env` afterwards does not change the existing
+database, and the backend will then fail to authenticate. To change them deliberately,
+either:
+
+- **keep your data:** change the password inside the database first, then update `.env`
+  to match and recreate the containers:
+  ```bash
+  docker compose exec db psql -U reorderly -d reorderly -c "ALTER ROLE reorderly PASSWORD 'new-password'"
+  docker compose up -d
+  ```
+- **or start over:** `docker compose down -v` deletes the volumes, **including all local
+  database data**, and the next `docker compose up` initialises them with the new values.
+
+Passwords may contain URL-reserved characters such as `@ : / # ? %`; the backend builds
+its connection URL with SQLAlchemy's `URL.create()`. In `.env`, write a literal `$` as
+`$$` (Docker Compose variable syntax).
+
+### Frontend dependencies
+
+`node_modules` lives in the named Docker volume `frontend_node_modules`. When
+`package-lock.json` changes (for example after `docker compose exec frontend npm install
+<package>`, or a `git pull`), the frontend container runs `npm ci` on its next start;
+ordinary restarts skip the install. No manual volume cleanup is needed.
 
 ### Health checks
 
@@ -104,5 +135,6 @@ scripts/     Database init scripts and, later, data generation tooling
 ## Configuration
 
 All configuration comes from environment variables (see [`.env.example`](.env.example)).
-Secrets are never committed. The default database password in `docker-compose.yml` is a
-local-development placeholder only.
+Secrets are never committed. The default database password (identical in
+`docker-compose.yml` and `.env.example`) is a local-development value for a database that
+is only reachable from `127.0.0.1`; use a strong, unique password anywhere else.

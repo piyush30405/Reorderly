@@ -5,23 +5,30 @@
 #   docker compose run --rm frontend npm test
 #
 # Values come from .env (copy .env.example). Defaults below are for local development
-# only and must never be used in production.
+# only and must never be used in production. They are identical to .env.example, so the
+# stack behaves the same with or without a .env file.
+#
+# All published ports bind to 127.0.0.1: services are reachable from this machine only,
+# never from the local network. Containers still reach each other by service name.
 
 name: reorderly
+
+x-postgres-credentials: &postgres-credentials
+  POSTGRES_USER: ${POSTGRES_USER:-reorderly}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-reorderly_dev_only}
+  POSTGRES_DB: ${POSTGRES_DB:-reorderly}
 
 services:
   db:
     image: postgres:17-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-reorderly}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-reorderly_dev_only}
-      POSTGRES_DB: ${POSTGRES_DB:-reorderly}
+      <<: *postgres-credentials
       # Created on first initialisation by scripts/db/init/01-create-test-database.sh
       POSTGRES_TEST_DB: ${POSTGRES_DB:-reorderly}_test
     ports:
       # Host port defaults to 5433 to avoid clashing with a locally installed PostgreSQL.
-      - "${POSTGRES_HOST_PORT:-5433}:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./scripts/db/init:/docker-entrypoint-initdb.d:ro
@@ -41,10 +48,15 @@ services:
       db:
         condition: service_healthy
     environment:
+      <<: *postgres-credentials
+      # The backend assembles its database URL from these parts with SQLAlchemy's
+      # URL.create(), so passwords may contain URL-reserved characters (docs/adr/0003).
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      # Integration tests use this separate database on the same server (docs/adr/0004).
+      TEST_POSTGRES_DB: ${POSTGRES_DB:-reorderly}_test
       ENVIRONMENT: ${ENVIRONMENT:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-reorderly}:${POSTGRES_PASSWORD:-reorderly_dev_only}@db:5432/${POSTGRES_DB:-reorderly}
-      TEST_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-reorderly}:${POSTGRES_PASSWORD:-reorderly_dev_only}@db:5432/${POSTGRES_DB:-reorderly}_test
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
       # Bind mounts from Windows/macOS hosts need polling for --reload to notice changes.
       WATCHFILES_FORCE_POLLING: ${WATCHFILES_FORCE_POLLING:-true}
@@ -53,7 +65,7 @@ services:
       sh -c "alembic upgrade head &&
              uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app"
     ports:
-      - "${BACKEND_HOST_PORT:-8000}:8000"
+      - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
     volumes:
       - ./backend:/app
     healthcheck:
@@ -79,17 +91,21 @@ services:
       VITE_API_PROXY_TARGET: http://backend:8000
       VITE_USE_POLLING: ${VITE_USE_POLLING:-true}
     ports:
-      - "${FRONTEND_HOST_PORT:-5173}:5173"
+      - "127.0.0.1:${FRONTEND_HOST_PORT:-5173}:5173"
     volumes:
       - ./frontend:/app
-      # Keep the image's node_modules (Linux binaries) instead of the host's.
-      - /app/node_modules
+      # Linux node_modules live in a named volume, not on the host. The image entrypoint
+      # (frontend/scripts/dev-entrypoint.sh) runs `npm ci` only when package-lock.json
+      # differs from what the volume was installed from (docs/adr/0002).
+      - frontend_node_modules:/app/node_modules
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:5173/ || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 12
-      start_period: 10s
+      # Allows time for a dependency reinstall after package-lock.json changes.
+      start_period: 180s
 
 volumes:
   pgdata:
+  frontend_node_modules:

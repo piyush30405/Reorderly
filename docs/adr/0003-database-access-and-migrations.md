@@ -16,6 +16,13 @@ named constraints and indexes.
 1. **Async SQLAlchemy 2 with the psycopg 3 driver** (`postgresql+psycopg://`). The same
    driver serves async app code, synchronous scripts and tests, and Procrastinate, so the
    project carries one PostgreSQL driver. `Settings` rejects URLs with any other scheme.
+   *(Amended during PR #1 review.)* The connection is configured as separate parts
+   (`POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`)
+   and assembled with SQLAlchemy's `URL.create()` (`Settings.sqlalchemy_database_url`),
+   never by string interpolation, so passwords may contain URL-reserved characters
+   (`@ : / # ? %`). The password is held as a `SecretStr`. `DATABASE_URL` remains an
+   optional full-URL override, which must then be URL-encoded by whoever sets it. Code
+   passes `URL` objects (to the engine, to Alembic via `Config.attributes`), not strings.
 2. **One engine per application instance**, created in `create_app()` (no I/O at
    creation) and disposed on shutdown. `pool_pre_ping=True` lets the app recover from a
    database restart without being restarted (verified manually in Phase 1).
@@ -28,7 +35,7 @@ named constraints and indexes.
    - `CreatedAtMixin` / `TimestampMixin` using `TIMESTAMPTZ`;
    - `Money = NUMERIC(12,2)` and `Quantity = NUMERIC(12,3)` (NFR-07, NFR-08).
 5. **Migrations are explicit Alembic revisions**, never `create_all()`. The database URL
-   is read from `DATABASE_URL`, not stored in `alembic.ini`.
+   comes from `Settings` (item 1), not from `alembic.ini`.
 6. **Phase 1 baseline revision `0001` is empty.** It creates no tables; it gives the
    history a root so readiness can compare the database revision against the code's head
    and Phase 2's first business migration has a parent. A test asserts the Phase 1 schema

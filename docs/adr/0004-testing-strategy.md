@@ -18,9 +18,17 @@ partial indexes, so tests against them would pass while production fails.
 - **Integration tests run against real PostgreSQL**: a dedicated database,
   `reorderly_test`, on the same Compose `db` service. It is created on first volume
   initialisation by `scripts/db/init/01-create-test-database.sh`.
-- Tests receive it through `TEST_DATABASE_URL`. The suite **refuses to run** if the
-  variable is missing or the database name does not end in `_test`, because the fixtures
-  migrate the schema down and up.
+- *(Amended during PR #1 review.)* The test URL is built like the application's: the
+  `POSTGRES_*` connection parts with `TEST_POSTGRES_DB` as the database name
+  (`TEST_DATABASE_URL` is an optional full-URL override). The suite **refuses to run** if
+  neither is set or the database name does not end in `_test`, because the fixtures
+  migrate the schema down and up. The guard checks only the name: never point it at a
+  shared server whose database happens to end in `_test`.
+- Failure modes are tested against real behaviour: a refused port (instant failure) and a
+  TCP server that accepts connections but never answers (the hang a real outage
+  produces), which proves the readiness timeout bounds the request.
+- A throwaway login role with a password full of URL-reserved characters verifies that
+  real connections work through `Settings` (dropped again after the test).
 - Each session starts with `alembic downgrade base` + `upgrade head`, so tests always run
   against the real migration history rather than `create_all()`.
 - HTTP tests use `httpx.AsyncClient` with `ASGITransport` against `create_app()`, so no

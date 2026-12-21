@@ -35,9 +35,14 @@ Report the actual output of these commands; never claim a result you did not obs
   `app/shared`.
 - Errors: raise `app.core.errors.AppError` subclasses; the envelope is in
   [ADR 0005](docs/adr/0005-api-conventions-and-health-checks.md).
-- Tests: backend integration tests use real PostgreSQL via `TEST_DATABASE_URL`
+- Tests: backend integration tests use real PostgreSQL via `TEST_POSTGRES_DB`
   ([ADR 0004](docs/adr/0004-testing-strategy.md)); never point tests at a database
   whose name does not end in `_test`.
+- Database URLs: build them with `Settings.sqlalchemy_database_url` / `URL.create()`, never
+  by string interpolation ([ADR 0003](docs/adr/0003-database-access-and-migrations.md)).
+- API responses: validate the shape of response bodies before the UI uses them, and use
+  `buildHeaders()` rather than spreading `init.headers`
+  ([ADR 0005](docs/adr/0005-api-conventions-and-health-checks.md)).
 - Frontend: show real backend data or an explicit empty/placeholder state, never
   hardcoded metrics or mock data standing in for missing backend functionality.
 - `.gitignore`: Python build directories are anchored to `/backend/`. Do not add bare

@@ -1,8 +1,10 @@
 """Shared pytest fixtures.
 
-Integration tests run against a **real PostgreSQL** database named by ``TEST_DATABASE_URL``
-(docs/adr/0004). The suite refuses to run against a database whose name does not end in
-``_test`` because it migrates the schema down and up.
+Integration tests run against a **real PostgreSQL** database (docs/adr/0004). The test
+database URL is assembled like the application's: from the ``POSTGRES_*`` connection parts
+with ``TEST_POSTGRES_DB`` as the database name (``TEST_DATABASE_URL`` is an optional
+full-URL override). The suite refuses to run against a database whose name does not end
+in ``_test`` because it migrates the schema down and up.
 """
 
 import os
@@ -12,7 +14,8 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy.engine import make_url
+from pydantic import ValidationError
+from sqlalchemy.engine import URL, make_url
 
 from alembic import command
 from app.core.config import Settings
@@ -20,15 +23,24 @@ from app.core.migrations import alembic_config
 from app.main import create_app
 
 
-def _test_database_url() -> str:
-    url = os.environ.get("TEST_DATABASE_URL")
-    if not url:
-        pytest.exit(
-            "TEST_DATABASE_URL is not set. Run the suite through Docker Compose: "
-            "`docker compose run --rm backend pytest`",
-            returncode=2,
-        )
-    database = make_url(url).database or ""
+def _test_database_url() -> URL:
+    override = os.environ.get("TEST_DATABASE_URL")
+    if override:
+        url = make_url(override)
+    else:
+        test_db = os.environ.get("TEST_POSTGRES_DB")
+        if not test_db:
+            pytest.exit(
+                "TEST_POSTGRES_DB (or TEST_DATABASE_URL) is not set. Run the suite through "
+                "Docker Compose: `docker compose run --rm backend pytest`",
+                returncode=2,
+            )
+        try:
+            base = Settings().sqlalchemy_database_url
+        except ValidationError as exc:
+            pytest.exit(f"Database connection settings are incomplete: {exc}", returncode=2)
+        url = base.set(database=test_db)
+    database = url.database or ""
     if not database.endswith("_test"):
         pytest.exit(
             f"Refusing to run tests against database {database!r}: name must end in '_test'.",
@@ -37,19 +49,33 @@ def _test_database_url() -> str:
     return url
 
 
-def run_alembic(database_url: str, action: str, target: str) -> None:
+def settings_for(url: URL, **overrides: Any) -> Settings:
+    """Settings pointing at ``url``, passed as separate parts (like production config)."""
+    values: dict[str, Any] = {
+        "environment": "test",
+        "postgres_host": url.host,
+        "postgres_port": url.port or 5432,
+        "postgres_user": url.username,
+        "postgres_password": url.password,
+        "postgres_db": url.database,
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+def run_alembic(database_url: URL, action: str, target: str) -> None:
     config = alembic_config(database_url)
     config.attributes["configure_logger"] = False
     getattr(command, action)(config, target)
 
 
 @pytest.fixture(scope="session")
-def test_database_url() -> str:
+def test_database_url() -> URL:
     return _test_database_url()
 
 
 @pytest.fixture(scope="session", autouse=True)
-def migrated_database(test_database_url: str) -> Iterator[None]:
+def migrated_database(test_database_url: URL) -> Iterator[None]:
     """Start every session from a clean schema at the migration head."""
     run_alembic(test_database_url, "downgrade", "base")
     run_alembic(test_database_url, "upgrade", "head")
@@ -57,11 +83,9 @@ def migrated_database(test_database_url: str) -> Iterator[None]:
 
 
 @pytest.fixture
-def make_settings(test_database_url: str) -> Callable[..., Settings]:
+def make_settings(test_database_url: URL) -> Callable[..., Settings]:
     def _make(**overrides: Any) -> Settings:
-        values: dict[str, Any] = {"database_url": test_database_url, "environment": "test"}
-        values.update(overrides)
-        return Settings(**values)
+        return settings_for(test_database_url, **overrides)
 
     return _make
 

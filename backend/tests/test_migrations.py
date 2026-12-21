@@ -4,13 +4,14 @@ from collections.abc import Iterator
 
 import pytest
 from sqlalchemy import Engine, create_engine, inspect, text
+from sqlalchemy.engine import URL
 
 from app.core.migrations import expected_head_revisions
 from tests.conftest import run_alembic
 
 
 @pytest.fixture
-def sync_engine(test_database_url: str) -> Iterator[Engine]:
+def sync_engine(test_database_url: URL) -> Iterator[Engine]:
     engine = create_engine(test_database_url)
     try:
         yield engine
@@ -33,7 +34,7 @@ def test_migration_history_has_a_single_head() -> None:
     assert len(expected_head_revisions()) == 1
 
 
-def test_upgrade_and_downgrade_round_trip(test_database_url: str, sync_engine: Engine) -> None:
+def test_upgrade_and_downgrade_round_trip(test_database_url: URL, sync_engine: Engine) -> None:
     try:
         run_alembic(test_database_url, "downgrade", "base")
         assert _current_revisions(sync_engine) == []

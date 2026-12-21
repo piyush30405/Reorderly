@@ -55,11 +55,29 @@ export async function parseApiError(response: Response): Promise<ApiError> {
   );
 }
 
+/** Error code used when a response body is not what the client expected. */
+export const INVALID_RESPONSE_CODE = "invalid_response";
+
+/**
+ * Normalise any `HeadersInit` (a `Headers` instance, a plain object or an array of
+ * `[name, value]` pairs) into a `Headers` object and default `Accept` to JSON.
+ *
+ * Object spread must not be used here: spreading a `Headers` instance copies nothing,
+ * which would silently drop headers such as `Authorization` or CSRF tokens.
+ */
+export function buildHeaders(init?: HeadersInit): Headers {
+  const headers = new Headers(init);
+  if (!headers.has("Accept")) {
+    headers.set("Accept", "application/json");
+  }
+  return headers;
+}
+
 /** JSON request helper for 2xx-only endpoints. */
 export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE_URL}${path}`, {
     ...init,
-    headers: { Accept: "application/json", ...init?.headers },
+    headers: buildHeaders(init?.headers),
   });
   if (!response.ok) {
     throw await parseApiError(response);

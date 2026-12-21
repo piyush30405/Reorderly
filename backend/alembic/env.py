@@ -4,10 +4,11 @@ import asyncio
 from logging.config import fileConfig
 
 from sqlalchemy import pool
-from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import async_engine_from_config
+from sqlalchemy.engine import URL, Connection
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from alembic import context
+from app.core.migrations import DATABASE_URL_ATTRIBUTE
 from app.shared.models import Base
 
 # Import every module's models here as they are added (Phase 2 onwards) so that
@@ -23,15 +24,15 @@ if config.config_file_name is not None and config.attributes.get("configure_logg
 target_metadata = Base.metadata
 
 
-def _database_url() -> str:
-    # An explicit URL (set by tests via app.core.migrations.alembic_config) wins;
-    # otherwise use the application's settings, i.e. the DATABASE_URL env variable.
-    explicit = config.get_main_option("sqlalchemy.url")
-    if explicit:
+def _database_url() -> URL:
+    # An explicit URL object (set by tests via app.core.migrations.alembic_config) wins;
+    # otherwise use the application's settings (POSTGRES_* parts or DATABASE_URL).
+    explicit = config.attributes.get(DATABASE_URL_ATTRIBUTE)
+    if explicit is not None:
         return explicit
     from app.core.config import get_settings
 
-    return get_settings().database_url
+    return get_settings().sqlalchemy_database_url
 
 
 def run_migrations_offline() -> None:
@@ -53,9 +54,7 @@ def _run_sync_migrations(connection: Connection) -> None:
 
 
 async def run_migrations_online() -> None:
-    section = config.get_section(config.config_ini_section, {})
-    section["sqlalchemy.url"] = _database_url()
-    engine = async_engine_from_config(section, prefix="sqlalchemy.", poolclass=pool.NullPool)
+    engine = create_async_engine(_database_url(), poolclass=pool.NullPool)
     async with engine.connect() as connection:
         await connection.run_sync(_run_sync_migrations)
     await engine.dispose()

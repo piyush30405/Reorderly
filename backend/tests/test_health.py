@@ -1,9 +1,12 @@
 """Liveness and readiness endpoints, exercised against real PostgreSQL."""
 
-from collections.abc import Iterator
+import asyncio
+import time
+from collections.abc import AsyncIterator, Iterator
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy.engine import URL
 
 from app.core.migrations import expected_head_revisions
 from tests.conftest import ClientFactory, run_alembic
@@ -73,7 +76,64 @@ async def test_readiness_503_when_database_unreachable(
 
 
 @pytest.fixture
-def unmigrated_database(test_database_url: str) -> Iterator[None]:
+async def silent_database_port() -> AsyncIterator[int]:
+    """A TCP server that accepts connections but never speaks.
+
+    This reproduces the common real outage mode (host up or packets dropped, PostgreSQL
+    not answering): the driver connects and then waits, so only the readiness timeout
+    can end the request. A refused port, by contrast, fails instantly.
+    """
+    held: list[asyncio.StreamWriter] = []
+
+    async def hold_open(_: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        held.append(writer)
+
+    server = await asyncio.start_server(hold_open, host="127.0.0.1", port=0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        yield port
+    finally:
+        for writer in held:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_readiness_503_when_database_does_not_respond(
+    make_client: ClientFactory, make_settings, silent_database_port: int
+) -> None:
+    readiness_timeout = 0.5
+    settings = make_settings(
+        database_url=(
+            f"postgresql+psycopg://reorderly:{UNREACHABLE_PASSWORD}"
+            f"@127.0.0.1:{silent_database_port}/reorderly_test"
+        ),
+        # The driver's own connect timeout is longer, so the readiness timeout must fire.
+        database_connect_timeout_seconds=10,
+        readiness_timeout_seconds=readiness_timeout,
+    )
+    _, client = await make_client(settings)
+
+    started = time.perf_counter()
+    response = await client.get("/api/v1/health/ready")
+    elapsed = time.perf_counter() - started
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["status"] == "not_ready"
+    assert body["checks"]["database"] == {
+        "status": "error",
+        "latency_ms": None,
+        "error": "TimeoutError",
+    }
+    assert body["checks"]["migrations"]["status"] == "error"
+    # Bounded by the readiness timeout, not the 10-second driver timeout.
+    assert elapsed < readiness_timeout + 2
+    assert UNREACHABLE_PASSWORD not in response.text
+
+
+@pytest.fixture
+def unmigrated_database(test_database_url: URL) -> Iterator[None]:
     run_alembic(test_database_url, "downgrade", "base")
     try:
         yield

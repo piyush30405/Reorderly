@@ -33,6 +33,14 @@ new Python releases.
   TanStack Query 5, Vitest 5, ESLint 10.
 - Dependencies were installed inside a container with `node_modules` in a Docker volume,
   to avoid syncing tens of thousands of files through OneDrive.
+- *(Amended during PR #1 review.)* In Compose, `node_modules` is the **named volume**
+  `frontend_node_modules`, not an anonymous one: Compose reuses anonymous volumes when it
+  recreates a container, so dependency changes were silently ignored after a rebuild. The
+  image entrypoint (`frontend/scripts/dev-entrypoint.sh`) compares a SHA-256 stamp of
+  `package-lock.json` stored in the volume with the current lockfile and runs `npm ci`
+  only when they differ, so ordinary restarts start immediately and lockfile changes are
+  always installed. The image writes the same stamp, so a new volume seeded from it does
+  not reinstall on first start.
 
 ### Dependencies added beyond the approved list
 

@@ -48,7 +48,21 @@ Every non-2xx response has the same shape:
 - Docker Compose uses readiness as the backend health check; the frontend container
   starts only after the backend is ready.
 - The frontend polls readiness every 15 seconds and shows one of: checking, connected,
-  database unavailable, migrations pending, unreachable.
+  database unavailable, migrations pending, unexpected response, unreachable.
+
+### Frontend response handling *(amended during PR #1 review)*
+
+- **Response bodies are validated at runtime before use.** A 503 can come from something
+  other than the backend (proxy, load balancer, maintenance page), so `fetchReadiness`
+  checks the body with `isReadiness()`; invalid JSON or an unexpected structure becomes an
+  `ApiError` with code `invalid_response` instead of a value the UI would crash on.
+- **A top-level error boundary** (`src/components/AppErrorBoundary.tsx`) wraps the app, so
+  any remaining render error shows a recoverable "Something went wrong / Reload" screen
+  rather than a blank page. Error details are logged to the console, not displayed.
+- **Request headers are normalised with the `Headers` API** (`buildHeaders()`), which
+  accepts a `Headers` instance, a plain object or `[name, value]` pairs. Object spread is
+  not used: spreading a `Headers` instance copies nothing and would drop `Authorization`
+  or CSRF headers.
 
 ## Consequences
 

@@ -109,4 +109,16 @@ describe("BackendStatus", () => {
 
     expect(await screen.findByText("Backend unreachable")).toBeInTheDocument();
   });
+
+  it.each([
+    ["a JSON body without checks", { status: "not_ready" }],
+    ["a JSON body with a non-object database check", { ...readiness(), checks: "down" }],
+  ])("reports an unexpected response instead of crashing on a 503 with %s", async (_l, body) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse(body, 503)));
+
+    renderWithClient(<BackendStatus />);
+
+    expect(await screen.findByText("Unexpected backend response")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveAttribute("data-state", "offline");
+  });
 });
