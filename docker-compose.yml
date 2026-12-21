@@ -1,0 +1,123 @@
+# Reorderly local development stack.
+#
+#   docker compose up --build          start db, backend and frontend
+#   docker compose run --rm backend pytest
+#   docker compose run --rm frontend npm test
+#
+# Values come from .env (copy .env.example). Defaults below are for local development
+# only and must never be used in production. They are identical to .env.example, so the
+# stack behaves the same with or without a .env file.
+#
+# All published ports bind to 127.0.0.1: services are reachable from this machine only,
+# never from the local network. Containers still reach each other by service name.
+
+name: reorderly
+
+x-postgres-credentials: &postgres-credentials
+  POSTGRES_USER: ${POSTGRES_USER:-reorderly}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-reorderly_dev_only}
+  POSTGRES_DB: ${POSTGRES_DB:-reorderly}
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      <<: *postgres-credentials
+      # Created on first initialisation by scripts/db/init/01-create-test-database.sh
+      POSTGRES_TEST_DB: ${POSTGRES_DB:-reorderly}_test
+    ports:
+      # Host port defaults to 5433 to avoid clashing with a locally installed PostgreSQL.
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./scripts/db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  backend:
+    build:
+      context: ./backend
+      target: dev
+    restart: unless-stopped
+    depends_on:
+      db:
+        # Started, not healthy: the API must come up (and answer liveness) even when
+        # PostgreSQL is unavailable. backend/scripts/dev-start.sh waits for the database
+        # before migrating, with a bounded retry (docs/adr/0005).
+        condition: service_started
+    environment:
+      <<: *postgres-credentials
+      # The backend assembles its database URL from these parts with SQLAlchemy's
+      # URL.create(), so passwords may contain URL-reserved characters (docs/adr/0003).
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      # Integration tests use this separate database on the same server (docs/adr/0004).
+      TEST_POSTGRES_DB: ${POSTGRES_DB:-reorderly}_test
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      # Bind mounts from Windows/macOS hosts need polling for --reload to notice changes.
+      WATCHFILES_FORCE_POLLING: ${WATCHFILES_FORCE_POLLING:-true}
+    # Apply migrations (retrying while the database starts), then serve. If the database
+    # stays unavailable the API still starts; readiness reports not_ready until it is
+    # reachable and migrated. Migrations are explicit Alembic revisions (docs/adr/0003).
+    command: ["sh", "/app/scripts/dev-start.sh"]
+    ports:
+      - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
+    volumes:
+      - ./backend:/app
+    # The backend's health check is *readiness* (database reachable and migrated), so
+    # `docker compose ps` and monitoring show it unhealthy whenever the database is down.
+    # Services that only need the API process (the frontend) wait for liveness instead.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/v1/health/ready', timeout=3).status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  frontend:
+    build:
+      context: ./frontend
+      target: dev
+    restart: unless-stopped
+    depends_on:
+      backend:
+        # Not service_healthy: that is backend *readiness*, which fails whenever the
+        # database is down, and the UI must still start to report that state. Instead the
+        # entrypoint waits for backend *liveness* (WAIT_FOR_URL) before starting Vite.
+        condition: service_started
+    environment:
+      VITE_API_PROXY_TARGET: http://backend:8000
+      VITE_USE_POLLING: ${VITE_USE_POLLING:-true}
+      WAIT_FOR_URL: http://backend:8000/api/v1/health
+      # Covers the backend's worst-case start with an unresponsive database (~105s).
+      WAIT_FOR_TIMEOUT_SECONDS: "150"
+    ports:
+      - "127.0.0.1:${FRONTEND_HOST_PORT:-5173}:5173"
+    volumes:
+      - ./frontend:/app
+      # Linux node_modules live in a named volume, not on the host. The image entrypoint
+      # (frontend/scripts/dev-entrypoint.sh) runs `npm ci` only when package-lock.json
+      # differs from what the volume was installed from (docs/adr/0002).
+      - frontend_node_modules:/app/node_modules
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:5173/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      # Allows time for a dependency reinstall after package-lock.json changes.
+      start_period: 180s
+
+volumes:
+  pgdata:
+  frontend_node_modules:
