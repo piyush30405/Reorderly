@@ -99,6 +99,16 @@ curl http://localhost:8000/api/v1/health         # liveness: process is up
 curl http://localhost:8000/api/v1/health/ready   # readiness: DB reachable and migrated (503 if not)
 ```
 
+The backend's Compose health check uses **readiness**, so `docker compose ps` shows it
+unhealthy while the database is down. Startup only depends on **liveness**: the backend
+API and the frontend start even when PostgreSQL is unavailable, and the UI shows
+"Database unavailable" until it returns, then recovers by itself. If migrations could not
+run at startup, apply them once the database is back:
+
+```bash
+docker compose exec backend alembic upgrade head
+```
+
 ## Running tests
 
 ```bash

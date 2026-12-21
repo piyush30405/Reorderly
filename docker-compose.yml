@@ -46,7 +46,10 @@ services:
     restart: unless-stopped
     depends_on:
       db:
-        condition: service_healthy
+        # Started, not healthy: the API must come up (and answer liveness) even when
+        # PostgreSQL is unavailable. backend/scripts/dev-start.sh waits for the database
+        # before migrating, with a bounded retry (docs/adr/0005).
+        condition: service_started
     environment:
       <<: *postgres-credentials
       # The backend assembles its database URL from these parts with SQLAlchemy's
@@ -60,14 +63,17 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
       # Bind mounts from Windows/macOS hosts need polling for --reload to notice changes.
       WATCHFILES_FORCE_POLLING: ${WATCHFILES_FORCE_POLLING:-true}
-    # Apply migrations, then serve. Migrations are explicit Alembic revisions (docs/adr/0003).
-    command: >
-      sh -c "alembic upgrade head &&
-             uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app"
+    # Apply migrations (retrying while the database starts), then serve. If the database
+    # stays unavailable the API still starts; readiness reports not_ready until it is
+    # reachable and migrated. Migrations are explicit Alembic revisions (docs/adr/0003).
+    command: ["sh", "/app/scripts/dev-start.sh"]
     ports:
       - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
     volumes:
       - ./backend:/app
+    # The backend's health check is *readiness* (database reachable and migrated), so
+    # `docker compose ps` and monitoring show it unhealthy whenever the database is down.
+    # Services that only need the API process (the frontend) wait for liveness instead.
     healthcheck:
       test:
         - CMD
@@ -86,10 +92,16 @@ services:
     restart: unless-stopped
     depends_on:
       backend:
-        condition: service_healthy
+        # Not service_healthy: that is backend *readiness*, which fails whenever the
+        # database is down, and the UI must still start to report that state. Instead the
+        # entrypoint waits for backend *liveness* (WAIT_FOR_URL) before starting Vite.
+        condition: service_started
     environment:
       VITE_API_PROXY_TARGET: http://backend:8000
       VITE_USE_POLLING: ${VITE_USE_POLLING:-true}
+      WAIT_FOR_URL: http://backend:8000/api/v1/health
+      # Covers the backend's worst-case start with an unresponsive database (~105s).
+      WAIT_FOR_TIMEOUT_SECONDS: "150"
     ports:
       - "127.0.0.1:${FRONTEND_HOST_PORT:-5173}:5173"
     volumes:

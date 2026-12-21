@@ -45,8 +45,21 @@ Every non-2xx response has the same shape:
 - Readiness is bounded by `READINESS_TIMEOUT_SECONDS` (default 3s) so it never hangs.
 - Error details are reduced to the exception class name (for example `OperationalError`).
   Hostnames, usernames and connection strings never reach the client (verified by test).
-- Docker Compose uses readiness as the backend health check; the frontend container
-  starts only after the backend is ready.
+- Docker Compose uses **readiness** as the backend health check, so `docker compose ps`
+  and monitoring show the backend unhealthy whenever the database is down.
+- *(Amended during PR #1 review.)* **Startup depends on liveness, never on readiness.**
+  The UI must start during a database outage so it can report it:
+  - the backend depends on `db` being *started*, not healthy;
+    `backend/scripts/dev-start.sh` retries `alembic upgrade head` (15 attempts, 5-second
+    connect timeout) and then starts the API even if migrations could not run;
+  - the frontend depends on the backend being *started*; its entrypoint waits (up to
+    150 s) for `GET /api/v1/health` before starting Vite.
+
+  If migrations were skipped because the database was down, readiness reports
+  `migrations pending` once the database returns; apply them with
+  `docker compose exec backend alembic upgrade head` (or restart the backend).
+  Verified by making PostgreSQL refuse the app database during a cold start: the
+  frontend started, showed "Database unavailable", and recovered without restarts.
 - The frontend polls readiness every 15 seconds and shows one of: checking, connected,
   database unavailable, migrations pending, unexpected response, unreachable.
 

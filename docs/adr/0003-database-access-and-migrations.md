@@ -41,8 +41,11 @@ named constraints and indexes.
    and Phase 2's first business migration has a parent. A test asserts the Phase 1 schema
    contains only `alembic_version`.
 7. **Development applies migrations on container start** (`alembic upgrade head` before
-   uvicorn). Production deployment strategy (a separate migration step) is decided in
-   Phase 9.
+   uvicorn). *(Amended during PR #1 review.)* `backend/scripts/dev-start.sh` retries while
+   the database starts, then starts the API even if migrations could not run, so a
+   database outage never prevents the API (and UI) from starting; readiness reports the
+   pending migrations instead (ADR 0005). Production deployment strategy (a separate
+   migration step) is decided in Phase 9.
 8. **PostgreSQL 17** (`postgres:17-alpine`). PostgreSQL 18 images move the data directory,
    which would change the volume layout for no Phase 1 benefit.
 

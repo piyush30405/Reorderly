@@ -20,4 +20,29 @@ else
   echo "[dev-entrypoint] dependencies installed"
 fi
 
+# Before starting the dev server, wait for backend *liveness* (WAIT_FOR_URL), not
+# readiness: the UI must start even when the database is down so it can show that state.
+# The wait is bounded; on timeout Vite starts anyway and the UI reports the backend as
+# unreachable until it responds. Other commands (`npm test`, `npm run lint`) never wait.
+case "$*" in
+  "npm run dev"*)
+    if [ -n "${WAIT_FOR_URL:-}" ]; then
+      timeout="${WAIT_FOR_TIMEOUT_SECONDS:-120}"
+      waited=0
+      echo "[dev-entrypoint] waiting up to ${timeout}s for backend liveness at ${WAIT_FOR_URL}"
+      until wget -q -T 3 -O /dev/null "$WAIT_FOR_URL" 2>/dev/null; do
+        if [ "$waited" -ge "$timeout" ]; then
+          echo "[dev-entrypoint] backend not live after ${timeout}s; starting anyway"
+          break
+        fi
+        sleep 2
+        waited=$((waited + 2))
+      done
+      if [ "$waited" -lt "$timeout" ]; then
+        echo "[dev-entrypoint] backend is live"
+      fi
+    fi
+    ;;
+esac
+
 exec "$@"

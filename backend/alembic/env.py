@@ -54,7 +54,11 @@ def _run_sync_migrations(connection: Connection) -> None:
 
 
 async def run_migrations_online() -> None:
-    engine = create_async_engine(_database_url(), poolclass=pool.NullPool)
+    # Bounded connect so an unresponsive database fails fast (the dev start script retries)
+    # instead of hanging the migration step indefinitely.
+    engine = create_async_engine(
+        _database_url(), poolclass=pool.NullPool, connect_args={"connect_timeout": 5}
+    )
     async with engine.connect() as connection:
         await connection.run_sync(_run_sync_migrations)
     await engine.dispose()
