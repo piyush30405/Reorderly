@@ -58,15 +58,63 @@ conversion to 3 decimal places (for example `1.5` in `PIECE`).
 
 ### Database backstop
 
-As defence in depth, each table storing a quantity gets a CHECK constraint that
-whole-number units hold whole values. On `products` (Phase 2) this applies to
-`reorder_level`:
+As defence in depth, each table storing a quantity gets named CHECK constraints. On
+`products` (Phase 2) they apply to `reorder_level`:
 
 ```sql
-CHECK (unit IN ('KG', 'LITRE') OR reorder_level = trunc(reorder_level))
+  reorder_level numeric(12,3) NOT NULL DEFAULT 0
+                CONSTRAINT ck_products_reorder_level_not_nan
+                  CHECK (reorder_level <> 'NaN'::numeric)
+                CONSTRAINT ck_products_reorder_level_non_negative
+                  CHECK (reorder_level >= 0),
+  CONSTRAINT ck_products_reorder_level_unit_precision
+    CHECK (unit IN ('KG','LITRE') OR reorder_level = trunc(reorder_level))
 ```
 
-and `products.unit` is limited to the eight units by a CHECK constraint, not a PostgreSQL
+**Why NaN needs its own constraint.** PostgreSQL can store `NaN` in a `NUMERIC(12,3)` column. It
+sorts `NaN` above every number and treats it as equal to itself, so `NaN >= 0` and
+`NaN = trunc(NaN)` are both **true**, and `NaN` passes the other two constraints. Verified on
+PostgreSQL 17.12:
+
+| Value | Result |
+|---|---|
+| `NaN` with only the other two constraints | **stored** |
+| `NaN` with `ck_products_reorder_level_not_nan` (`PIECE` and `KG`) | rejected by that constraint |
+| `Infinity` | rejected by the `NUMERIC(12,3)` type itself (`numeric field overflow`) |
+| `-1` in `KG`; `1.5` in `PIECE` | rejected by the non-negative and unit-precision constraints |
+| `0.750 KG`, `2.000 PIECE`, `0 ML`, `999999999.999 KG` | accepted |
+
+The column type stays `NUMERIC(12,3)`, so decision A3 is unchanged. Quantity columns added in
+later phases get the same `NaN` constraint.
+
+### Numeric edge cases never become a 500
+
+**At the API.** Verified with the project's FastAPI and Pydantic versions and error handlers:
+
+| Input | Result |
+|---|---|
+| `NaN`, `Infinity`, `-Infinity`, as JSON numbers or strings; the number `1e400` | 422 `validation_error`: Pydantic's `Decimal` accepts only finite values |
+| The **string** `"1e400"` or `"1E+999999"` | Accepted by Pydantic as a finite `Decimal`. A validator that quantises first then raises `decimal.InvalidOperation`, which became **HTTP 500** |
+
+So `validate_quantity`, and `validate_price` in the same way, check in this order and never
+quantise before the range is known: finite, not negative, within range, decimal places, and only
+then quantise. They still check for non-finite values themselves, for callers other than the API.
+
+**At the database**, if a value gets past the validators:
+
+| Value in `reorder_level` | PostgreSQL error | Response |
+|---|---|---|
+| `NaN`, a negative, or a fraction in a whole-number unit | 23514, naming the `ck_products_reorder_level_*` constraint | 422 `invalid_quantity` |
+| `Infinity`, `-Infinity`, or 1,000,000,000 and above | **22003** numeric overflow, with **no constraint name** | 422 `invalid_quantity` |
+
+- SQLAlchemy raises 23514 as `IntegrityError` and 22003 as `DataError`, so the service handles
+  both. Handling only constraint violations would turn an overflow into a 500.
+- In `products`, only `reorder_level` can raise 22003: the price domain is unscaled and reports
+  every violation by constraint name.
+- An error matching none of the known constraints is still a 500, because it is a bug that should
+  be seen, not hidden.
+
+`products.unit` is limited to the eight units by a CHECK constraint, not a PostgreSQL
 `ENUM` type, so adding a unit later is a simple constraint change in a migration.
 
 ### Units of batches and other records (A5, A6)

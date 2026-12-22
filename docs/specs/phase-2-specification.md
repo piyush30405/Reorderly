@@ -1,10 +1,9 @@
 # Phase 2 specification: authentication and product catalogue
 
-- **Status:** Final specification for review (revision 3). Revision 2 was approved with two
-  decisions (the `money_amount` domain and operator password recovery), which are
-  incorporated here as proposed implementation details. No Phase 2 application code is
-  written until this final review is complete.
-- **Date:** 2026-12-21
+- **Status:** Specification for review (revision 5). It corrects four errors in revision 4 and
+  settles its open concurrency and security questions, keeping every decision approved with
+  revision 3. No Phase 2 application code is written until this review is complete.
+- **Date:** 2026-12-22
 - **Branch:** `feature/phase-2-auth-catalogue`
 - **Decisions:** [ADR 0006](../adr/0006-authentication-and-rbac.md) (authentication and
   roles), [ADR 0007](../adr/0007-store-timezone-and-currency.md) (timezone and currency),
@@ -34,6 +33,35 @@
 |---|---|
 | `money_amount` domain approved: two meaningful decimals, `NUMERIC(12,2)` range, NaN/±Infinity rejected, negatives rejected where non-negative, no rounding, backend validation first, SQLAlchemy/Alembic compatibility verified, documented as an explicit SRS 6.2 deviation | §3.2, §3.4, §4; ADR 0007 "Database-level price precision" |
 | Operator `reset-password` approved with safeguards | §6.1; ADR 0006 "Operator password recovery" |
+
+### Revision 4 changes (findings from the final review of revision 3)
+
+| # | Finding | Resolved in |
+|---|---|---|
+| R4-1 | Replay detection could deadlock with user deactivation | §5.4; ADR 0006 "Lock strategy" |
+| R4-2 | Concurrent changes could leave no active owner | §5.5; ADR 0006 "User management" |
+| R4-3 | `reorder_level` accepted `NaN` at database level | §3.2; ADR 0008 "Database backstop" |
+| R4-4 | Uvicorn's proxy-header support was assumed to be off by default | §9.1; ADR 0006 "Login rate limiting" |
+| R4-5 | Shared client IP behind the Vite proxy; production client-IP strategy | §9.1; ADR 0006 "Login rate limiting" |
+| R4-6 | Wrong explanation of how the logout cookie is deleted | §5.3; ADR 0006 "Logout" |
+| R4-7 | Overstated browser support for `Secure` cookies on localhost | §9.2; ADR 0006 "Browser support for local development" |
+
+### Revision 5 changes (review of revision 4)
+
+| # | Topic | Resolved in |
+|---|---|---|
+| R5-1 | Deactivated caller: 401 or 403 | §5.5; ADR 0006 "User management" |
+| R5-2 | A temporary 503 on refresh must not sign the user out | §5.6, §10; ADR 0006 "Refresh responses and the cookie" |
+| R5-3 | SQL example revoked sessions on every role change | ADR 0006 "User management" |
+| R5-4 | Mislabelled test history | ADR 0006 "Evidence for the locking design" |
+| R5-A | Concurrent logins and hash upgrades | §5.7; ADR 0006 "Login sequence" |
+| R5-B | Bootstrap with an email that already exists | §6; ADR 0006 "Owner bootstrap and first login" |
+| R5-C | Refresh 401 cases and cookie clearing | §5.6; ADR 0006 "Refresh responses and the cookie" |
+| R5-D | Re-checking the owner in every owner-only change | §5.4, §5.5; ADR 0006 "Lock strategy", "User management" |
+| R5-E | Lockout after an owner-initiated password reset | §5.7; ADR 0006 "User management" |
+| R5-F | Simultaneous attempts against the login limit | §5.7; ADR 0006 "Login rate limiting" |
+| R5-G | Meaning of `last_owner` | §5.5; ADR 0006 "User management" |
+| R5-H | Numeric edge cases and database errors | §3.2, §4; ADR 0008 "Numeric edge cases never become a 500" |
 
 ## 1. Scope
 
@@ -83,7 +111,8 @@ backend/app/
 ```
 
 Dependency direction: `products` and `auth` call `audit.service`. `products` uses `auth`
-only through `require_roles`. No module queries another module's tables.
+only through `require_roles` and one service function that takes the owner lock and re-checks
+the caller inside the transaction (§5.5). No module queries another module's tables.
 
 ## 3. Database migration plan
 
@@ -131,11 +160,12 @@ CREATE TABLE refresh_tokens (
 );
 CREATE INDEX ix_refresh_tokens_family_id ON refresh_tokens (family_id);
 
-CREATE TABLE login_attempts (                 -- failed attempts only
+CREATE TABLE login_attempts (                 -- failed and in-progress attempts (§5.7)
   id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   email        varchar(254) NOT NULL,         -- normalised
   ip_address   inet         NOT NULL,
-  attempted_at timestamptz  NOT NULL DEFAULT now()
+  attempted_at timestamptz  NOT NULL DEFAULT now(),
+  failed_at    timestamptz  NULL              -- NULL while the password is being checked
 );
 CREATE INDEX ix_login_attempts_email_ip_time ON login_attempts (email, ip_address, attempted_at);
 
@@ -199,7 +229,11 @@ CREATE TABLE products (                       -- SRS 6.2
                               CHECK (selling_price >= 0),
   cost_price    money_amount  NOT NULL CONSTRAINT ck_products_cost_price_non_negative
                               CHECK (cost_price >= 0),
-  reorder_level numeric(12,3) NOT NULL DEFAULT 0 CHECK (reorder_level >= 0),
+  reorder_level numeric(12,3) NOT NULL DEFAULT 0
+                CONSTRAINT ck_products_reorder_level_not_nan
+                  CHECK (reorder_level <> 'NaN'::numeric)
+                CONSTRAINT ck_products_reorder_level_non_negative
+                  CHECK (reorder_level >= 0),
   is_active     boolean       NOT NULL DEFAULT true,
   created_at    timestamptz   NOT NULL DEFAULT now(),
   updated_at    timestamptz   NOT NULL DEFAULT now(),
@@ -226,6 +260,12 @@ CREATE INDEX ix_products_sku_trgm    ON products USING gin (sku gin_trgm_ops);
   2. The domain and the column checks are the database backstop. An `IntegrityError` on
      `money_amount_*` or `ck_products_*_price_non_negative` is mapped to 422
      `invalid_price`, never 500.
+- **`reorder_level` and NaN:** the column stays `NUMERIC(12,3)` (ADR 0008 A3). PostgreSQL
+  treats `NaN >= 0` and `NaN = trunc(NaN)` as true, so `NaN` needs its own constraint. The
+  type itself rejects ±Infinity and out-of-range values, but with SQLSTATE 22003 and **no
+  constraint name**. The service maps both kinds of error, 23514 on a
+  `ck_products_reorder_level_*` constraint (`IntegrityError`) and 22003 (`DataError`), to 422
+  `invalid_quantity`, never 500.
 - **SRS deviation note:** the migration's docstring records the deviation from SRS 6.2.
 - **Downgrade:** drop `products`, `product_categories` and the `money_amount` domain. The
   `pg_trgm` extension is left installed: it may predate this revision, it holds no data,
@@ -279,15 +319,15 @@ Errors use the Phase 1 envelope (ADR 0005). Money and quantities are JSON string
 
 | Method & path | Roles | Purpose | Success | Notable errors |
 |---|---|---|---|---|
-| `POST /auth/login` | public | Email + password → access token; sets refresh cookie | 200 | 401 `invalid_credentials`, 429 `rate_limited` |
-| `POST /auth/refresh` | refresh cookie | Rotate refresh token → new access token (§5.1) | 200 | 401 `invalid_refresh_token`, 403 `origin_not_allowed`, 503 `service_unavailable` |
-| `POST /auth/logout` | refresh cookie (optional) | Revoke session, clear cookie (§5.3) | 204 (always, except origin) | 403 `origin_not_allowed` |
+| `POST /auth/login` | public | Email + password → access token; sets refresh cookie | 200 | 401 `invalid_credentials`, 429 `rate_limited`, 503 `service_unavailable` |
+| `POST /auth/refresh` | refresh cookie | Rotate refresh token → new access token (§5.1) | 200 | 401 `invalid_refresh_token` or `refresh_token_missing`, 403 `origin_not_allowed`, 503 `service_unavailable` (§5.6) |
+| `POST /auth/logout` | refresh cookie (optional) | Revoke session, clear cookie (§5.3) | 204 (§5.3) | 403 `origin_not_allowed`, 503 `service_unavailable` |
 | `GET /auth/me` | any | Current user | 200 | 401 |
 | `GET /users` | OWNER | List users (paginated, filter `role`, `is_active`) | 200 | 401, 403 |
 | `POST /users` | OWNER | Create user | 201 | 409 `email_conflict`, 422 |
 | `GET /users/{id}` | OWNER | User details | 200 | 404 |
-| `PATCH /users/{id}` | OWNER | Change `full_name`, `role`, `is_active` | 200 | 409 `last_owner`, 422 |
-| `POST /users/{id}/reset-password` | OWNER | Set a new password; revokes sessions | 204 | 422 |
+| `PATCH /users/{id}` | OWNER | Change `full_name`, `role`, `is_active` | 200 | 409 `self_change_not_allowed` or `last_owner` (§5.5), 422 |
+| `POST /users/{id}/reset-password` | OWNER | Set a new password; revokes sessions and clears the user's failed-login records | 204 | 422 |
 | `GET /categories` | any | List categories | 200 | 401 |
 | `POST /categories` | OWNER | Create category | 201 | 409 `category_name_conflict` |
 | `PATCH /categories/{id}` | OWNER | Rename / change `expiry_warning_days` | 200 | 409, 422 |
@@ -301,7 +341,10 @@ Errors use the Phase 1 envelope (ADR 0005). Money and quantities are JSON string
 | `GET /settings/store` | any authenticated | Read-only `{timezone, currency, locale}` (§8) | 200 | 401 |
 
 Authentication failures: 401 `unauthorized` (missing, malformed or invalid token) or
-401 `token_expired`; wrong role: 403 `forbidden`. Pagination: `limit` (default 25,
+401 `token_expired`; wrong role: 403 `forbidden`. **Every owner-only change** (all `OWNER` rows
+except `GET`) re-checks the caller inside its transaction and can also return 401, 403 or 503
+(§5.5). A 503 `service_unavailable` means a database lock was not obtained within 5 s: no data
+changed, and `Retry-After` is set. Pagination: `limit` (default 25,
 maximum 100) and `offset`; responses are `{items, total, limit, offset}`. Search escapes
 `%` and `_` in `q`. There are no `DELETE` endpoints for users, categories or products
 (A12 for products; users and categories by the same principle).
@@ -315,6 +358,11 @@ maximum 100) and `offset`; responses are `{items, total, limit, offset}`. Search
   `invalid_price`; values are never rounded (ADR 0007). Accepted prices are quantised to
   2 places before storage. A database-level rejection is also mapped to 422
   `invalid_price` (§3.2).
+- **Numeric input in general:** the request schema already rejects NaN and ±Infinity with 422
+  `validation_error`, so through the API that code appears instead of `invalid_price` or
+  `invalid_quantity`. Finite strings such as `"1e400"` do get past the schema. The validators
+  therefore check the range **before** quantising; the other order crashed with a 500 in
+  testing (ADR 0008).
 - **`reorder_level`:** validated by `validate_quantity(..., allow_zero=True)` against the
   product's unit (ADR 0008). A unit change revalidates the existing `reorder_level`.
 - **Warning days:** an integer from 0 to 365.
@@ -350,14 +398,22 @@ Full rules are in ADR 0006 B; the essentials:
 - **Mitigation in the frontend:**
   - an in-flight refresh is never aborted;
   - refreshes are serialised per tab and across tabs (Web Locks);
-  - a refresh is never retried automatically after a network error.
+  - a refresh is never retried automatically after a network error or a 500, only after the
+    API's own 503, which guarantees the token was not consumed (§5.6).
 - **Audit meaning:** the replay event means "possible theft *or* a lost response", with
   IP and User-Agent recorded.
 
 ### 5.3 Logout (finding 3)
 
-- **Always clears the cookie:** idempotent, always 204, and the cookie is cleared with
-  matching attributes, except when the `Origin` check fails (403, nothing changed).
+- **Always clears the cookie, except when the `Origin` check fails** (403, nothing changed).
+  Idempotent, 204. If the session lock is not obtained in 5 s, the response is 503: the cookie
+  is still cleared, but **server-side revocation is not guaranteed**. Only 204 is a confirmed
+  logout; on anything else the frontend signs out locally and says the server could not
+  confirm it.
+- **How deletion works:** the browser matches the cookie by name, domain and path. The
+  clearing response repeats the name and `Path`, omits `Domain` like the original, and sets
+  `Max-Age=0`. It also repeats `HttpOnly`, `Secure` and `SameSite` for consistency, although
+  they are not part of the match.
 - **Per state:**
   - valid or already-used token in an active family: revoke the session and audit
     `auth.logout`;
@@ -365,6 +421,83 @@ Full rules are in ADR 0006 B; the essentials:
     audit.
 - **No bearer token needed.** The frontend clears local session state and goes to
   `/login` whatever the outcome.
+
+### 5.4 Lock order (findings R4-1, R5-D)
+
+Every transaction on users, sessions or the catalogue takes only the locks it needs, always in
+this order:
+
+1. the **owner lock**, one advisory lock: shared for every owner-only change, exclusive for a
+   change to anyone's role or status, or the creation of an owner;
+2. the target `users` row, **`FOR NO KEY UPDATE`**, never `FOR UPDATE`;
+3. `refresh_token_families` rows, `FOR UPDATE`, in `id` order;
+4. the product or category row;
+5. inserts and updates, including the audit row.
+
+- **Why `FOR NO KEY UPDATE`:** inserting an audit row makes PostgreSQL take `FOR KEY SHARE` on
+  the referenced user. `FOR UPDATE` blocks that, which deadlocks a replay against a
+  deactivation. `FOR NO KEY UPDATE` allows it, while still serialising two changes to the
+  same user.
+- **No upgrades:** shared or exclusive is decided from the request before anything is read.
+- **New passwords are hashed before** the owner lock is taken.
+- **`users.email` is not editable in Phase 2.** Updating it would take the stronger lock.
+- The lock taken by each operation is listed in ADR 0006 "Lock strategy".
+
+### 5.5 Owner authorisation and the last owner (findings R4-2, R5-1, R5-D, R5-G)
+
+**Every owner-only change re-checks the caller inside its transaction,** after taking the owner
+lock and reading fresh from the database: creating users, name edits, role changes,
+deactivation, reactivation, password resets, and product and category changes. The lock is kept
+until commit, so owner rights cannot be removed halfway through.
+
+| Caller, once the lock is held | Response |
+|---|---|
+| Active `OWNER` | the change continues |
+| Active, but no longer `OWNER` | 403 `forbidden` |
+| Inactive | 401 `unauthorized`, as on any protected request |
+
+**Invariant:** once the first owner exists, there is always at least one active `OWNER`.
+
+| Situation, checked in this order | Response |
+|---|---|
+| Nothing would change | 200, no audit row |
+| The caller would demote or deactivate themselves, even if other owners exist | 409 `self_change_not_allowed` |
+| Changing someone else would leave no active owner | 409 `last_owner`: a safety net that should not occur through the API |
+
+### 5.6 Refresh responses and the frontend (findings R5-2, R5-C)
+
+| Response | Cookie | Meaning | Frontend |
+|---|---|---|---|
+| 401 `refresh_token_missing` | cleared | never signed in, or already signed out | `/login`, no message |
+| 401 `invalid_refresh_token` | cleared | unknown, expired, revoked, replayed, or the user is inactive | `/login` with "Your session ended. Please sign in again." |
+| 403 `origin_not_allowed` | untouched | request from another site | error; not a logout |
+| 503 `service_unavailable` from the API | untouched | the token was **not** consumed | **stays signed in**; retries after `Retry-After`, at most twice |
+| 500, a network error, or a 503 that is not the API's | untouched | outcome unknown | **stays signed in**; no automatic retry |
+
+- **Only a 401 ends the session in the frontend.** If refresh still fails after the retries, the
+  action fails with "The server is busy. Please try again." At startup, a "Can't reach the
+  server" screen with a Retry button appears instead of the login page.
+- **One public code for five invalid cases:** a token thief does not learn which applied. The
+  exact reason is written to the server log, without the token.
+- **Login, refresh and logout share one cross-tab lock,** so a late 401 in one tab cannot clear a
+  cookie another tab has just received.
+
+### 5.7 Login, hash upgrades and the login limit (findings R5-A, R5-E, R5-F)
+
+1. **Reserve** an attempt in its own short transaction, under a lock for that email and IP.
+   Failed **and in-progress** attempts count; at five, the response is 429.
+2. **Verify** the password with no transaction open.
+3. **Lock** the user row and read the hash again. If it changed, **verify the password against
+   the new hash**: a hash upgrade by another correct login passes, a password reset does not.
+4. **Create** the session, clear the failed attempts and write the audit row.
+
+- **Exactly five wrong passwords** can be tested per window, however many arrive together.
+- **Known trade-off:** correct logins hold a place while in progress. Six simultaneous correct
+  logins for one email and IP give one 429, and after four failures only one of two succeeds.
+- **Password resets, by an owner or an operator, clear that email's failed-login records for
+  every IP.** Attempts still in progress stay counted.
+- The five-per-15-minutes threshold and the shared-IP limitation in development (§9.1) are
+  unchanged, and forwarded headers are still ignored.
 
 ## 6. Owner bootstrap and first login (finding 4)
 
@@ -381,14 +514,20 @@ the README's new "First-time setup" section will document:
    with the owner's email and password. The app opens on Overview.
 4. Go to **Settings → Users** to create `INVENTORY_STAFF` accounts.
 
-**Command behaviour:**
-- exit 0 when the owner is created;
-- exit 0 with no changes when an active owner already exists (idempotent; never modifies
-  an existing account);
-- exit 1 on invalid input;
-- exit 2 when the database is unreachable or not at the latest migration;
-- concurrent runs are serialised by an advisory lock;
-- audited as `auth.owner_bootstrapped`.
+**Command behaviour:** it never modifies an existing account.
+
+| Situation, checked in this order | Effect | Exit code |
+|---|---|---|
+| Missing or unknown option, invalid email format, empty name | none | 1 |
+| Database unreachable, not at the latest migration, or the lock not obtained in 5 s | none | 2 |
+| An active owner exists, whether or not it has this email | none; the password is not asked for | 0 |
+| Password length wrong, or the two entries differ | none | 1 |
+| No active owner, and the email belongs to a staff member or an inactive owner | none; asks for another email | 1 |
+| No active owner, and the email is unused | owner created; audit `auth.owner_bootstrapped` | 0 |
+
+- The owner check is repeated under the exclusive owner lock (§5.4), so concurrent runs and
+  user-management changes cannot interleave with it.
+- Option errors must return 1, not `argparse`'s default of 2.
 
 ### 6.1 Operator password recovery
 
@@ -408,7 +547,7 @@ docker compose exec backend python -m app.modules.auth.cli reset-password --emai
 - **What it never does:** create users, create an owner, or change role, status, email or
   name.
 - **Exit codes:** 0 reset; 1 unknown user, invalid password, missing or mismatched
-  confirmation, or aborted; 2 database not ready.
+  confirmation, or aborted; 2 database not ready, or a lock not obtained in 5 s.
 
 ## 7. Product state transitions (finding 6)
 
@@ -433,7 +572,9 @@ docker compose exec backend python -m app.modules.auth.cli reset-password --emai
 
 - **Optional reason:** both endpoints accept a body `{"reason": "…"}` (≤ 500 characters),
   recorded in `audit_logs.reason`.
-- **Row lock:** the service locks the product row (`SELECT … FOR UPDATE`), so concurrent
+- **Owner re-check:** every catalogue change takes the shared owner lock and re-checks the
+  caller first (§5.5).
+- **Row lock:** the service then locks the product row (`SELECT … FOR UPDATE`), so concurrent
   identical requests produce exactly one state change and one audit row.
 - **No deletion:** the database row, SKU and all history are kept (A12).
 - **Visibility of inactive products:**
@@ -470,14 +611,46 @@ docker compose exec backend python -m app.modules.auth.cli reset-password --emai
 | `JWT_SECRET_KEY` | none | Required in `test` and `production`; in `development` a random key is generated per process if unset (ADR 0006). |
 | `JWT_ACCESS_TOKEN_TTL_SECONDS` | `900` | 15 minutes |
 | `REFRESH_TOKEN_TTL_DAYS` | `7` | Absolute session lifetime |
-| `REFRESH_COOKIE_SECURE` | `true` | Kept `true`; localhost is a secure context |
-| `LOGIN_MAX_FAILED_ATTEMPTS` | `5` | Per email + IP |
+| `REFRESH_COOKIE_SECURE` | `true` | `false` is for local development only; the application refuses to start with it in `production` (§9.2) |
+| `LOGIN_MAX_FAILED_ATTEMPTS` | `5` | Per email + IP; in effect per email in development (§9.1) |
 | `LOGIN_ATTEMPT_WINDOW_SECONDS` | `900` | 15 minutes |
 | `STORE_TIMEZONE` | `Asia/Kolkata` | Validated with `zoneinfo` |
 | `STORE_CURRENCY` | `INR` | Only `INR` accepted for now |
 
-The client IP for rate limiting is the direct peer address. Uvicorn's proxy-header
-support stays off, so a client cannot spoof its IP with `X-Forwarded-For`.
+### 9.1 Client IP and proxy headers (findings R4-4, R4-5)
+
+- **Explicit in every start command.** Uvicorn 0.58.0 trusts `X-Forwarded-For` from loopback by
+  default. Phase 2 adds `--no-proxy-headers` to `backend/scripts/dev-start.sh` and to the
+  runtime `CMD` in `backend/Dockerfile`, so the client IP is always the direct peer and cannot
+  be forged.
+- **Shared IP in development.** Behind the Vite proxy every browser has the frontend
+  container's address, so the login limit is in effect per email. Someone using the same
+  machine who knows an email can lock that account out for 15 minutes at a time. This is
+  accepted for development; the thresholds are unchanged.
+- **Production (Phase 9):** one trusted reverse proxy that **overwrites** `X-Forwarded-For`, a
+  backend reachable only through it, and
+  `--proxy-headers --forwarded-allow-ips=<that proxy>`, never `*`. The full requirements are in
+  ADR 0006 "Login rate limiting".
+
+**Verified with Uvicorn 0.58.0, with the client sending `X-Forwarded-For`:**
+
+| Options | Header sent | IP the application sees |
+|---|---|---|
+| defaults, peer is loopback | `6.6.6.6` (forged) | `6.6.6.6` |
+| `--no-proxy-headers` | `6.6.6.6` (forged) | the real peer |
+| `--no-proxy-headers`, with `FORWARDED_ALLOW_IPS=*` in the environment | `6.6.6.6` (forged) | the real peer |
+| `--proxy-headers`, trusting only the proxy | `6.6.6.6, 203.0.113.9` (proxy appended the second) | `203.0.113.9` |
+| `--proxy-headers`, trusting `*` | `6.6.6.6, 203.0.113.9` | `6.6.6.6` |
+| `--proxy-headers`, peer not trusted | `6.6.6.6` (forged) | the real peer |
+
+### 9.2 Browsers for local development (finding R4-7)
+
+- **Supported:** Chromium-based browsers at `http://localhost:5173` (`Secure` cookie tested on
+  Chromium 156).
+- **Firefox:** expected to work according to MDN; not tested in this project.
+- **Safari: not supported over plain HTTP.** MDN's compatibility data says it does not send
+  `Secure` cookies to `http://localhost` (WebKit bug 281149), so sessions would end on reload.
+- **Over HTTPS** this difference between browsers does not arise.
 
 ## 10. Frontend
 
@@ -490,12 +663,13 @@ support stays off, so a client cannot spoof its IP with `X-Forwarded-For`.
 - **Refresh discipline (§5.2):**
   - refreshes are serialised per tab (one shared promise) and across tabs
     (`navigator.locks.request("reorderly-auth-refresh", …)`);
+  - login and logout run under the same cross-tab lock, because they also write the cookie;
   - an in-flight refresh is never aborted;
-  - no automatic retry after a network error;
-  - a failed refresh signs the user out, with the "session ended" message on the login
-    page.
+  - **only a 401 signs the user out** (§5.6); a 503 from the API is retried at most twice, and
+    a network error or 500 is not retried automatically.
 - **Logout:** calls `/auth/logout`, then always clears local state and the query cache and
-  goes to `/login`.
+  goes to `/login`. Unless the response was 204, it says that the server could not confirm
+  the logout.
 - **Routing:**
   - `/login` is public; everything else is behind `RequireAuth`;
   - `/settings` is also behind `RequireRole("OWNER")`, which renders the no-access screen
@@ -549,8 +723,8 @@ test running afterwards.
 5. **Serial execution:** the suite runs serially. Running it in parallel against one
    database (for example with `pytest-xdist`) is not supported, and `conftest.py`
    refuses to run if it detects xdist workers.
-6. **Concurrency tests:** tests that open several connections (concurrent refresh,
-   concurrent bootstrap) commit real rows. The next test's setup truncation removes them.
+6. **Concurrency tests:** tests that open several connections (refresh, bootstrap, and the
+   lock-order and owner tests in §12) commit real rows. The next test's setup truncation removes them.
 
 The Phase 1 test asserting "no business tables" is replaced by one asserting the exact
 table set at head on the migrations database.
@@ -578,18 +752,49 @@ table set at head on the migrations database.
 - **Lost response:** rotate, discard the response, present the old token: 401, family
   revoked, `auth.refresh_reuse_detected` audited.
 - **Logout:** each row of the ADR 0006 logout table (valid, used, expired, revoked,
-  unknown, missing, bad `Origin`). The cookie-clearing header has the right attributes,
-  and calling logout twice is idempotent.
-- **Owner bootstrap:** creates the owner (exit 0); a second run is a no-op (exit 0) and
-  the existing password still works; two concurrent runs create exactly one owner;
-  invalid input gives exit 1; a database not at head gives exit 2 with no changes; there
-  is no password argument.
-- **User management:** owner-only; email conflict; last-owner and self-demotion
-  protections; password reset and deactivation revoke all sessions.
+  unknown, missing, bad `Origin`). The clearing header has the same name and `Path` as the
+  login cookie, no `Domain`, and `Max-Age=0`; calling logout twice is idempotent.
+- **Concurrency:** every test in §12.1.
+- **Refresh responses (§5.6):** each row of the table, checking the code and whether
+  `Set-Cookie` is present. The replay row also checks the audit event, and the 503 row checks
+  that the same token still works afterwards.
+- **Login sequence (§5.7):** an outdated hash is upgraded once; a user deactivated between
+  verification and the lock gets 401.
+- **Login limit:** an interrupted attempt stays counted; a success clears only failed attempts;
+  an owner's and an operator's password reset both clear the email's records for every IP.
+- **Owner authorisation (§5.5):** for **every** owner-only change, a caller demoted after
+  authentication gets 403, and a deactivated one gets 401, with nothing changed. A test fails
+  if a new owner-only route lacks the re-check.
+- **Last owner:** self-demotion and self-deactivation give 409 `self_change_not_allowed` with one
+  owner and with two. `last_owner` is tested on the service function, because the API cannot
+  reach it.
+- **Role change without deactivation:** the user's sessions stay valid, and the new role applies
+  on the next request.
+- **Lock timeout:** for each kind of lock, a holder on another connection leads to 503 (or CLI
+  exit 2) with no data changed.
+- **No `FOR UPDATE` on `users`** in the emitted SQL.
+- **Client IP (§9.1):** a real Uvicorn process started with `--no-proxy-headers` ignores a forged
+  `X-Forwarded-For` from loopback, and `login_attempts` records the peer address. Both start
+  commands contain the flag.
+- **Cookie configuration (§9.2):** the application refuses to start with
+  `REFRESH_COOKIE_SECURE=false` in `production`.
+- **Owner bootstrap:** every row of the §6 table, including the exit code and that existing
+  accounts are byte-for-byte unchanged; an email belonging to active staff, inactive staff, an
+  inactive owner and an active owner; two concurrent runs create exactly one owner; a repeated
+  run asks for no password; there is no password argument.
+- **User management:** owner-only; email conflict; password reset and deactivation revoke all
+  sessions.
 - **Permission matrix:** every route tested against anonymous, staff and owner callers,
   including `GET /settings/store` for both roles.
 - **Quantities (ADR 0008):** every unit at its precision boundary, negative values, the
-  range limit, and the CHECK backstop.
+  range limit, and non-finite values. **At database level, direct SQL inserts into
+  `products.reorder_level` of `NaN` (for `PIECE` and `KG`), `-1`, and `1.5` for `PIECE` each fail
+  with the named constraint**; `Infinity`, `-Infinity` and `1000000000` fail with SQLSTATE
+  22003; `0.750` for `KG` is accepted.
+- **Numeric errors never become a 500:** for prices and `reorder_level`, through the API: `NaN`,
+  `Infinity` and `-Infinity` as numbers and strings, `1e400`, `"1e400"`, `"1E+999999"` and
+  `"1e-400"` all give 422. With the validator bypassed, every database rejection above also
+  gives 422 from the service.
 - **Prices:**
   - `validate_price` rejects `1.005`, negatives, NaN, ±Infinity and values above
     9,999,999,999.99, and accepts `12.5` (stored as `12.50`);
@@ -636,10 +841,14 @@ table set at head on the migrations database.
 - **Auth flow:**
   - refresh on start; a 401 triggering one shared refresh and a retry;
   - cross-tab lock used (Web Locks mocked);
-  - no retry after a network error;
-  - a failed refresh signs out with the "session ended" message;
+  - no automatic retry after a network error, a 500, or a 503 without the API's error body;
+  - **a 503 from the API keeps the user signed in**: retried at most twice, honouring
+    `Retry-After`; then an error message, or the Retry screen at startup;
+  - a 401 signs out, with the "session ended" message except for `refresh_token_missing`;
+  - login, refresh and logout all use the cross-tab lock;
   - the token is never written to storage.
-- **Logout:** clears state even when the request fails.
+- **Logout:** clears state even when the request fails; shows the "could not confirm" message
+  unless the response was 204.
 - **Access:** route guards; `/settings` shows the no-access screen for staff without
   calling owner APIs.
 - **Products:** list, search, pagination, create/edit with backend validation errors;
@@ -651,19 +860,60 @@ table set at head on the migrations database.
 as owner → create a product → find it by search → log in as staff and confirm read-only
 access).
 
+### 12.1 Concurrency tests
+
+Each runs on separate database connections, **in both orders** where the order can vary, with the
+order forced by holding one transaction open. A = the acting owner, B = another owner, X = a
+staff member. "Revoked" means the session can no longer be used.
+
+**Status: none of these tests exists yet.** "Prototype" records whether a throwaway script
+running the same SQL (no HTTP, CLI, browser or real password hashing) gave the expected result.
+
+| # | Race | Expected responses | Expected database state | Expected audit events | Prototype |
+|---|---|---|---|---|---|
+| C1 | Two correct logins, outdated hash | 200 and 200 | two sessions; hash upgraded; no attempts left | `auth.login_succeeded` ×2 | as expected, 40 runs |
+| C2a | Login with the old password; the reset commits first | 401 and 204 | no usable session; new hash; one failed attempt | `auth.login_failed`, `user.password_reset` | as expected, 60 runs |
+| C2b | The same; the login commits first | 200 and 204 | its session revoked (`password_reset`); new hash; no attempts | `auth.login_succeeded`, `user.password_reset` | as expected, 20 runs |
+| C3a | Refresh and logout, same token; refresh first | 200 and 204 | session revoked (`logout`), including the new token | `auth.logout` | as expected, 29 runs |
+| C3b | The same; logout first | 401 and 204 | session revoked (`logout`) | `auth.logout`; **no** replay event | as expected, 31 runs |
+| C4a | Refresh and deactivation of X; refresh first | 200 and 200 | X inactive; session revoked (`user_inactive`) | `user.deactivated` | as expected, 51 runs |
+| C4b | The same; deactivation first | 401 and 200 | the same | `user.deactivated` | as expected, 9 runs |
+| C5a | Logout and password reset of X; logout first | 204 and 204 | session revoked (`logout`); new hash | `auth.logout`, `user.password_reset` | as expected, 50 runs |
+| C5b | The same; reset first | 204 and 204 | session revoked (`password_reset`); new hash | `user.password_reset` | as expected, 10 runs |
+| C6 | A and B demote each other | one 200, one 403 | exactly one active owner | `user.updated` ×1 | as expected, 60 runs |
+| C7a | A creates staff, B demotes A; creation first | 201 and 200 | staff exists; A is staff | `user.created`, `user.updated` | as expected, 26 runs |
+| C7b | The same; demotion first | 403 and 200 | **no** new user; A is staff | `user.updated` | as expected, 34 runs |
+| C8a | A resets X's password, B demotes A; reset first | 204 and 200 | X's new hash, sessions revoked; A is staff | `user.password_reset`, `user.updated` | as expected, 20 runs |
+| C8b | The same; demotion first | 403 and 200 | X's hash and sessions unchanged; A is staff | `user.updated` | as expected, 40 runs |
+| C9 | 20 simultaneous wrong passwords, same email and IP | 401 ×5, 429 ×15 | five failed attempts | `auth.login_failed` ×5, `auth.login_rate_limited` ×15 | as expected, 15 runs |
+| C10 | `create-owner` and A creating an owner through the API, same email | exit 0 and 201 | the API's owner only; nothing changed by the CLI | `user.created` | as expected, 40 runs |
+| C11 | Two `create-owner` runs, no owner yet | exit 0 and 0 | exactly one owner | `auth.owner_bootstrapped` ×1 | as expected, 40 runs |
+| C12 | `create-owner` while the only owner is being reactivated (by a script holding the owner lock) | exit 0 | one active owner, none created | none | as expected, 40 runs |
+| C13a | Replay and deactivation of X; replay first | 401 and 200 | session revoked (`replay_detected`); X inactive | `auth.refresh_reuse_detected`, `user.deactivated` | as expected, 33 runs |
+| C13b | The same; deactivation first | 401 and 200 | session revoked (`user_inactive`); X inactive | `user.deactivated`; **no** replay event, because the session was already revoked | as expected, 7 runs |
+| C14 | Two refreshes with the same token | one 200, one 401 | session revoked (`replay_detected`) | `auth.refresh_reuse_detected` | as expected, 40 runs |
+| C15a | A edits a product, B demotes A; edit first | 200 and 200 | product changed; A is staff | `product.updated`, `user.updated` | as expected, 30 runs |
+| C15b | The same; demotion first | 403 and 200 | product unchanged; A is staff | `user.updated` | as expected, 30 runs |
+
+- **C10** cannot have another outcome: the API needs an active owner, and `create-owner` does
+  nothing when one exists.
+- **Mixed load:** all operations at random from 16 connections, asserting no deadlock, always at
+  least one active owner, and no usable session for an inactive user. Prototype: 2,547
+  operations in 14 s, all three held.
+
 ## 13. Implementation order (small, reviewable commits)
 
 1. Documentation: ADRs 0006–0008 and this specification.
 2. Shared foundations: settings additions, `quantities.py`, `money.py`, `store_time.py`,
    `pagination.py`, `security.py`, the test-isolation fixtures (§11), with unit tests.
 3. Migration `0002` + `auth` and `audit` modules + operator CLI (`create-owner`,
-   `reset-password`) + tests.
+   `reset-password`) + `--no-proxy-headers` in both backend start commands (§9.1) + tests.
 4. Migration `0003` (with the `pg_trgm` preflight) + `products`/`categories` + `settings`
    modules + tests.
 5. Frontend auth: token store, refresh discipline, provider, guards, login page.
 6. Frontend Products and Settings pages, formatters, status card timezone.
-7. README ("First-time setup"), AGENTS, `.env.example` updates; full validation; pull
-   request.
+7. README ("First-time setup", supported development browsers), AGENTS, `.env.example`
+   updates; full validation; pull request.
 
 Every commit keeps the application working and its tests passing.
 
@@ -676,12 +926,18 @@ Every commit keeps the application working and its tests passing.
 3. Concurrent refreshes with the same token never both succeed; replay detection, family
    revocation and audit are committed together; a lost refresh response ends the session
    as specified, with no grace period.
+   Replay detection, logout, login, deactivation and password reset follow one lock order
+   (§5.4) and do not deadlock with each other. No session created with an old password
+   survives a password reset, and two correct logins never fail each other because a hash was
+   upgraded.
 4. Logout is idempotent and clears the cookie in every case listed in ADR 0006 (except a
    rejected `Origin`).
 5. Owner bootstrap is idempotent and concurrency-safe, with no default credentials. The
    README documents the first-time setup and first login. Operator `reset-password`
    follows every safeguard in ADR 0006 and §6.1.
-6. Owners manage users; the store can never lose its last active owner.
+6. Owners manage users. Through the API and CLI the store can never lose its last active
+   owner, including when owners act at the same moment. No owner-only change completes after
+   the caller has lost owner rights (§5.5).
 7. Owners create, edit, deactivate and reactivate products following §7. Staff have
    read-only access. No product is ever deleted.
 8. Categories are seeded with the SRS defaults; only owners create them and edit
@@ -692,7 +948,8 @@ Every commit keeps the application working and its tests passing.
 11. Quantities follow ADR 0008; prices and quantities are never silently rounded. Prices
     are also protected at database level by the `money_amount` domain (NaN, ±Infinity,
     excess precision and out-of-range values rejected), and Alembic autogenerate reports
-    no schema drift at head.
+    no schema drift at head. `products.reorder_level` also rejects `NaN` at database level
+    and stays `NUMERIC(12,3)`. No numeric input or numeric database error causes a 500.
 12. Tests are isolated as in §11: schema-changing tests never touch the data-test
     database, and every data test starts from a clean, seeded state.
 13. Authentication, user management and catalogue changes are audited in the same
@@ -700,3 +957,12 @@ Every commit keeps the application working and its tests passing.
 14. Times display in Asia/Kolkata and money in ₹ with Indian digit grouping.
 15. All backend and frontend tests, lint, type checks and the production build pass;
     Docker Compose starts healthy; CLAUDE.md and `docs/SRS.md` are unchanged.
+16. Every backend start command sets Uvicorn's proxy-header behaviour explicitly, and a
+    forged `X-Forwarded-For` never reaches the rate limiter or the audit log (§9.1).
+17. The README names the supported development browsers and does not claim Safari support
+    over plain HTTP (§9.2).
+18. A temporary 503 never signs a user out or clears the refresh cookie on refresh; only a 401
+    does (§5.6).
+19. No more than five wrong passwords can be tested per email and IP in 15 minutes, however many
+    requests arrive together (§5.7).
+20. Every concurrency test in §12.1 passes, in both orders where the order can vary.
