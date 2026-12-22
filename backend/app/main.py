@@ -1,5 +1,6 @@
 """FastAPI application factory."""
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -13,10 +14,18 @@ from app.core.logging import configure_logging
 from app.core.migrations import expected_head_revisions
 from app.modules.health.routes import router as health_router
 
+logger = logging.getLogger(__name__)
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings.log_level)
+    if settings.jwt_secret_key_generated:
+        logger.warning(
+            "JWT_SECRET_KEY is not set: generated a random signing key for this process. "
+            "Access tokens become invalid when the process restarts. To keep them valid, set "
+            "JWT_SECRET_KEY (at least 32 characters), for example in .env."
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

@@ -9,7 +9,7 @@ from httpx import AsyncClient
 from sqlalchemy.engine import URL
 
 from app.core.migrations import expected_head_revisions
-from tests.conftest import ClientFactory, run_alembic
+from tests.conftest import ClientFactory, run_alembic, settings_for
 
 # Port 1 on loopback refuses connections immediately, giving a fast, deterministic failure.
 UNREACHABLE_PASSWORD = "s3cret-must-not-leak"
@@ -133,16 +133,19 @@ async def test_readiness_503_when_database_does_not_respond(
 
 
 @pytest.fixture
-def unmigrated_database(test_database_url: URL) -> Iterator[None]:
-    run_alembic(test_database_url, "downgrade", "base")
+def unmigrated_database(migrations_database_url: URL) -> Iterator[URL]:
+    run_alembic(migrations_database_url, "downgrade", "base")
     try:
-        yield
+        yield migrations_database_url
     finally:
-        run_alembic(test_database_url, "upgrade", "head")
+        run_alembic(migrations_database_url, "upgrade", "head")
 
 
-@pytest.mark.usefixtures("unmigrated_database")
-async def test_readiness_503_when_migrations_not_applied(client: AsyncClient) -> None:
+async def test_readiness_503_when_migrations_not_applied(
+    make_client: ClientFactory, unmigrated_database: URL
+) -> None:
+    _, client = await make_client(settings_for(unmigrated_database))
+
     response = await client.get("/api/v1/health/ready")
 
     assert response.status_code == 503

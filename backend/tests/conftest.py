@@ -5,6 +5,10 @@ database URL is assembled like the application's: from the ``POSTGRES_*`` connec
 with ``TEST_POSTGRES_DB`` as the database name (``TEST_DATABASE_URL`` is an optional
 full-URL override). The suite refuses to run against a database whose name does not end
 in ``_test`` because it migrates the schema down and up.
+
+Tests that change the schema use a second database (``..._migrations_test``), so the main
+test database is migrated once per session and never downgraded afterwards. The suite runs
+serially: the databases are shared, so pytest-xdist workers are refused.
 """
 
 import os
@@ -24,6 +28,17 @@ from alembic import command
 from app.core.config import Settings
 from app.core.migrations import alembic_config
 from app.main import create_app
+
+TEST_JWT_SECRET = "test-only-jwt-secret-key-never-use-outside-tests"
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        pytest.exit(
+            "Running under pytest-xdist is not supported: the tests share their databases. "
+            "Run the suite serially.",
+            returncode=2,
+        )
 
 
 def _test_database_url() -> URL:
@@ -83,6 +98,7 @@ def settings_for(url: URL, **overrides: Any) -> Settings:
     """Settings pointing at ``url``, passed as separate parts (like production config)."""
     values: dict[str, Any] = {
         "environment": "test",
+        "jwt_secret_key": TEST_JWT_SECRET,
         "postgres_host": url.host,
         "postgres_port": url.port or 5432,
         "postgres_user": url.username,
@@ -99,9 +115,7 @@ def run_alembic(database_url: URL, action: str, target: str) -> None:
     getattr(command, action)(config, target)
 
 
-@pytest.fixture(scope="session")
-def test_database_url() -> URL:
-    url = _test_database_url()
+def _provision(url: URL) -> URL:
     try:
         ensure_test_database_exists(url)
     except SQLAlchemyError as exc:
@@ -111,6 +125,18 @@ def test_database_url() -> URL:
             returncode=2,
         )
     return url
+
+
+@pytest.fixture(scope="session")
+def test_database_url() -> URL:
+    return _provision(_test_database_url())
+
+
+@pytest.fixture(scope="session")
+def migrations_database_url(test_database_url: URL) -> URL:
+    """The database for schema-changing tests. Leave it at head after changing it."""
+    name = (test_database_url.database or "").removesuffix("_test")
+    return _provision(test_database_url.set(database=f"{name}_migrations_test"))
 
 
 @pytest.fixture(scope="session", autouse=True)
