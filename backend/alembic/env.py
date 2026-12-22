@@ -8,12 +8,14 @@ from sqlalchemy import pool
 from sqlalchemy.engine import URL, Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
+import app.modules.audit.models
+import app.modules.auth.models  # noqa: F401
 from alembic import context
 from app.core.migrations import DATABASE_URL_ATTRIBUTE
 from app.shared.models import Base
 
-# Import every module's models here as they are added (Phase 2 onwards) so that
-# autogenerate can see them, e.g. `import app.modules.auth.models` (with a noqa F401).
+# Every module's models are imported above (add new ones there) so that autogenerate can
+# see them in Base.metadata.
 
 config = context.config
 
@@ -43,13 +45,23 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
+        # Each revision commits on its own, so a failing revision leaves the database
+        # at the previous one.
+        transaction_per_migration=True,
     )
     with context.begin_transaction():
         context.run_migrations()
 
 
 def _run_sync_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        compare_type=True,
+        # Each revision commits on its own, so a failing revision leaves the database
+        # at the previous one.
+        transaction_per_migration=True,
+    )
     with context.begin_transaction():
         context.run_migrations()
 
