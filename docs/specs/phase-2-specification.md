@@ -900,8 +900,11 @@ Each runs on separate database connections, **in both orders** where the order c
 order forced by holding one transaction open. A = the acting owner, B = another owner, X = a
 staff member. "Revoked" means the session can no longer be used.
 
-**Status: C1 and C9 exist as application tests** (`backend/tests/test_auth_concurrency.py`,
-added in M3). The other tests in this table depend on later milestones and do not exist yet.
+**Status: C1, C9 and C11 exist as application tests.** C1 and C9 are in
+`backend/tests/test_auth_concurrency.py` (added in M3); C11 is
+`test_two_concurrent_runs_create_exactly_one_owner` in `backend/tests/test_auth_cli.py`
+(added with the `create-owner` command). The other tests in this table depend on later
+milestones and do not exist yet.
 "Prototype" records whether a throwaway script running the same SQL (no HTTP, CLI, browser or
 real password hashing) gave the expected result.
 

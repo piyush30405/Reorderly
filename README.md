@@ -18,7 +18,7 @@ store's records.
 | Phase | Scope | State |
 |---|---|---|
 | 1 | Foundation and Docker environment | **Complete** |
-| 2 | Authentication and product catalogue | Not started |
+| 2 | Authentication and product catalogue | **In progress** |
 | 3 | Inventory batches and goods receiving | Not started |
 | 4 | POS, simulated payments, FEFO and approvals | Not started |
 | 5 | FreshGuard and notifications | Not started |
@@ -27,8 +27,18 @@ store's records.
 | 8 | Dashboard analytics and integration | Not started |
 | 9 | Automated testing, documentation and deployment | Not started |
 
-Phase 1 delivers the running skeleton only: no business features or business tables yet.
-Every navigation page in the UI is an explicit "Not implemented yet" placeholder.
+Phase 1 delivered the running skeleton. Phase 2 has so far added, in the backend only:
+
+- the authentication and audit tables (migration `0002`: users, refresh-token families and
+  refresh tokens, login attempts, audit log; the refresh-token tables are not used yet);
+- sign-in (`POST /api/v1/auth/login`) with short-lived access tokens, `GET /api/v1/auth/me`,
+  and role checks that re-read the user from the database on every request;
+- an audit log of authentication events;
+- the `create-owner` command for the first owner account (see "First-time setup" below).
+
+Not built yet: session refresh and logout, user management, the product catalogue, and the
+web sign-in page. Every navigation page in the UI is still an explicit "Not implemented yet"
+placeholder.
 
 ## Stack
 
