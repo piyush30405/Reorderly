@@ -539,16 +539,29 @@ the README's new "First-time setup" section will document:
 
 | Situation, checked in this order | Effect | Exit code |
 |---|---|---|
-| Missing or unknown option, invalid email format, empty name | none | 1 |
-| Database unreachable, not at the latest migration, or the lock not obtained in 5 s | none | 2 |
+| Missing or unknown option, invalid email format, invalid name | none | 1 |
+| Database configuration invalid, database unreachable, or not at the latest migration | none | 2 |
 | An active owner exists, whether or not it has this email | none; the password is not asked for | 0 |
+| No active owner, and the email belongs to a staff member or an inactive owner | none; the password is not asked for; asks for another email | 1 |
 | Password length wrong, or the two entries differ | none | 1 |
-| No active owner, and the email belongs to a staff member or an inactive owner | none; asks for another email | 1 |
+| The owner lock is not obtained in 5 s | none | 2 |
+| Under the lock: an active owner now exists | none | 0 |
+| Under the lock: the email is now in use | none | 1 |
+| Any other database error or unexpected error | none; only the error type is shown | 2 |
 | No active owner, and the email is unused | owner created; audit `auth.owner_bootstrapped` | 0 |
 
-- The owner check is repeated under the exclusive owner lock (§5.4), so concurrent runs and
-  user-management changes cannot interleave with it.
-- Option errors must return 1, not `argparse`'s default of 2.
+- **Why the email is checked before the password:** both checks need only the options and
+  the database, so the command refuses a used email before asking for a password. The
+  operator does not type a password only to be told the email is taken, and a refused run
+  never handles a password at all. ADR 0006 fixes only "options, readiness, active owner,
+  then password"; this order is consistent with it.
+- Both conditions (an active owner exists; the email is in use) are checked again under the
+  exclusive owner lock (§5.4) in the transaction that inserts, so concurrent runs and
+  user-management changes cannot interleave with them.
+- Option errors must return 1, not `argparse`'s default of 2, and never repeat a rejected
+  value.
+- Error output names at most an exception type: never its message, a traceback, SQL, the
+  database URL or a credential.
 
 ### 6.1 Operator password recovery
 

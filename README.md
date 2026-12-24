@@ -109,6 +109,31 @@ run at startup, apply them once the database is back:
 docker compose exec backend alembic upgrade head
 ```
 
+### First-time setup: create the owner account
+
+A new database has no accounts, and there is no default user or password. Once the stack
+is up and `GET /api/v1/health/ready` returns 200, create the first owner:
+
+```bash
+docker compose exec backend python -m app.modules.auth.cli create-owner --email owner@example.com --name "Store Owner"
+```
+
+Enter the password twice when prompted (12–128 characters; input is hidden). For scripted
+setups, add `--password-stdin` and pipe the password in on one line (use
+`docker compose exec -T` so Compose passes the pipe through). The password is never
+accepted as a command-line argument.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Owner created, or an active owner already exists (nothing changed; safe to re-run) |
+| `1` | Invalid options, name or email; the email belongs to an existing account; the password is invalid, empty or the two entries differ; or aborted (Ctrl-C or end of input). Nothing changed |
+| `2` | Invalid configuration (including a malformed `DATABASE_URL`), database unreachable or not migrated, lock not obtained in time (another account change in progress), another database error, or an unexpected error. Nothing changed; fix the cause and try again |
+
+The command only ever creates one new account and never changes existing ones. Rules and
+design: [ADR 0006](docs/adr/0006-authentication-and-rbac.md), "Owner bootstrap and first
+login". The web sign-in page is not built yet; for now, sign in through the API
+(`POST /api/v1/auth/login`, also available in the Swagger UI).
+
 ## Running tests
 
 ```bash
