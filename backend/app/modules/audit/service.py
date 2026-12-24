@@ -124,6 +124,15 @@ _SECRET_TEXT = (
 )
 
 
+def looks_like_credential(text: str) -> bool:
+    """Whether ``text`` contains something shaped like a JWT or an Argon2 hash.
+
+    Callers that audit text they do not control (such as a User-Agent header) redact it
+    when this is true, so a crafted value cannot make ``record`` refuse the event.
+    """
+    return any(pattern.search(text) for pattern in _SECRET_TEXT)
+
+
 def is_secret_key(key: str) -> bool:
     folded = key.casefold()
     return folded in _SECRET_KEY_NAMES or any(part in folded for part in _SECRET_KEY_PARTS)

@@ -344,30 +344,49 @@ is always safe. The frontend clears its in-memory token and cached data and goes
 ### Login sequence
 
 1. **Reserve an attempt** (see "Login rate limiting"). If the limit is reached, return 429.
-2. **Verify the password with no transaction open**, against the hash read a moment earlier
-   (`H1`). If it is correct and outdated, also compute the upgraded hash now.
-3. **Open the session transaction** and lock the user row `FOR NO KEY UPDATE`. Read
-   `password_hash` (`H2`) and `is_active` again.
-4. **Decide:**
+2. **Read the user's password hash** (`H1`) in a short read, then **verify the password with no
+   transaction open**. If it is correct and outdated, also compute the upgraded hash now.
+3. **Open a short transaction** and lock the user row `FOR NO KEY UPDATE`. Read `password_hash`
+   (`H2`) and `is_active` again.
+4. **Decide, under the lock:**
 
    | After the lock | Action |
    |---|---|
-   | User inactive | failed login (401) |
-   | `H2` equals `H1` | proceed; store the upgraded hash if there is one |
-   | `H2` differs from `H1` | **verify the submitted password against `H2`**: if it matches, proceed without storing anything; if not, failed login (401) |
+   | User inactive | end the transaction; failed login (401) |
+   | `H2` equals the verified hash | store the upgraded hash if there is one, then step 5 in this transaction |
+   | `H2` differs from the verified hash | end the transaction, which releases the lock, writing nothing. **Verify the password against `H2` with no transaction open.** If it does not match, failed login (401). If it matches, `H2` becomes the verified hash (with a new upgraded hash if it is outdated) and step 3 runs again |
 
-5. Create the session, clear the failed attempts, write the audit row, and commit.
+5. Create the session, clear the failed attempts, write the audit row, and commit. The access
+   token is issued only after this commit.
+
+**Bounded retries.** Step 3 runs at most 3 times (`MAX_LOCK_ROUNDS`). If the hash has changed
+again by the third locked read, login stops with 503 `service_unavailable` and `Retry-After`. It
+commits nothing, issues no token and writes no audit row, and the reservation stays counted like
+any interrupted attempt. Each change needs a concurrent password write, so even a second round is
+rare.
 
 **Why verify again.** A changed hash has two innocent-looking causes. A second correct login may
 have just upgraded it (same password, so both must succeed), or the password was just reset (the
 old one must fail). Only checking the password against the new hash tells them apart.
 
-**Alternatives considered:** rejecting whenever the hash changed (revision 4) fails one of two
-correct logins. Never locking lets an old password survive a reset. Holding the lock throughout
-is simplest, but it makes every login for a user wait for the slow hashing of the others.
+**Why Argon2id never runs inside a transaction or under the lock.** Argon2id is deliberately slow
+and memory-hard. A check made while the row is locked would hold that lock, and the database
+connection, for the whole computation, so other changes to the same user would queue behind it.
+The design keeps every locked transaction short. Login is accepted only in a locked transaction
+that re-reads the hash and status and finds both unchanged, so a reset or deactivation committed
+at any point between the checks is always seen: an old password cannot get past a password reset.
 
-**Trade-off:** in the rare case of a changed hash, one extra Argon2id check runs while the user row
-is locked. That delays only other changes to the same user.
+**Alternatives considered:**
+- rejecting whenever the hash changed (revision 4) fails one of two correct logins;
+- never locking lets an old password survive a reset;
+- holding the lock throughout makes every login for a user wait for the slow hashing of the
+  others;
+- verifying the new hash while the row is locked (revision 5 as first approved) holds the lock
+  during an Argon2id check;
+- retrying without a limit could keep a login looping for as long as the hash keeps changing.
+
+**Trade-off:** in the rare case of a changed hash, the login takes one more Argon2id check and one
+more short locked transaction.
 
 ### Login rate limiting (SRS section 15)
 

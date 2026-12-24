@@ -50,6 +50,16 @@ class AppError(Exception):
             self.headers = headers
 
 
+class ServiceUnavailableError(AppError):
+    """A database lock was not obtained in time: nothing was changed, so retrying is safe."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "service_unavailable"
+
+    def __init__(self, message: str = "The server is busy. Please try again.") -> None:
+        super().__init__(message, headers={"Retry-After": "1"})
+
+
 def _envelope(status_code: int, code: str, message: str, details: Any = None) -> JSONResponse:
     body = ErrorResponse(error=ErrorBody(code=code, message=message, details=details))
     return JSONResponse(status_code=status_code, content=jsonable_encoder(body))

@@ -4,6 +4,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import anyio.to_thread
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -12,6 +13,8 @@ from app.core.database import Database
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging
 from app.core.migrations import expected_head_revisions
+from app.core.security import warm_up_password_hashing
+from app.modules.auth.routes import router as auth_router
 from app.modules.health.routes import router as health_router
 
 logger = logging.getLogger(__name__)
@@ -30,6 +33,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
+            # Create the dummy hash now, so the first sign-in with an unknown email does
+            # not take noticeably longer than other failed sign-ins (ADR 0006 "Passwords").
+            await anyio.to_thread.run_sync(warm_up_password_hashing)
             yield
         finally:
             # Dispose on every shutdown path, including one that exits via an exception.
@@ -60,6 +66,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_error_handlers(app)
 
     app.include_router(health_router, prefix=settings.api_v1_prefix)
+    app.include_router(auth_router, prefix=settings.api_v1_prefix)
     return app
 
 

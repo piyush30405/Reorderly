@@ -93,6 +93,12 @@ def _get_dummy_hash() -> str:
         return _dummy_hash
 
 
+def warm_up_password_hashing() -> None:
+    """Create the dummy hash ahead of the first request that needs it (call at startup)."""
+    with _hash_slots:
+        _get_dummy_hash()
+
+
 def verify_dummy_password_sync(password: str) -> None:
     """Spend the same time as a real verification, for an email with no account."""
     with _hash_slots, contextlib.suppress(VerifyMismatchError):
@@ -119,6 +125,16 @@ JWT_AUDIENCE = "reorderly-api"
 ACCESS_TOKEN_TYPE = "access"
 
 _REQUIRED_CLAIMS = ["sub", "role", "type", "iat", "exp", "jti", "iss", "aud"]
+
+# Timestamp claims Reorderly checks the type of. iat and exp are required; nbf is never
+# issued, but PyJWT honours it if present, so its type is held to the same rule.
+_TIMESTAMP_CLAIMS = ("iat", "exp", "nbf")
+
+
+def _is_integer_timestamp(value: object) -> bool:
+    """Only a real JSON integer. Excludes bool (an int subclass), float and numeric strings,
+    all of which PyJWT 2.15 would otherwise coerce with int()."""
+    return type(value) is int
 
 
 class AccessTokenError(Exception):
@@ -182,6 +198,27 @@ def decode_access_token(token: str, settings: Settings) -> AccessTokenClaims:
     """
     # "from None": library messages can quote parts of the rejected token.
     try:
+        # Pass 1: signature, algorithm, issuer, audience and required claims, with the time
+        # checks off, so timestamp types are checked before any value is read as a time.
+        # Reorderly issues only integer timestamps (create_access_token).
+        unchecked_times = jwt.decode(
+            token,
+            settings.jwt_secret,
+            algorithms=[JWT_ALGORITHM],
+            audience=JWT_AUDIENCE,
+            issuer=JWT_ISSUER,
+            options={
+                "require": _REQUIRED_CLAIMS,
+                "strict_aud": True,
+                "verify_exp": False,
+                "verify_iat": False,
+                "verify_nbf": False,
+            },
+        )
+        for name in _TIMESTAMP_CLAIMS:
+            if name in unchecked_times and not _is_integer_timestamp(unchecked_times[name]):
+                raise InvalidAccessTokenError("Access token is invalid")
+        # Pass 2: the complete validation, including expiry and issued-in-the-future.
         claims = jwt.decode(
             token,
             settings.jwt_secret,
@@ -199,8 +236,8 @@ def decode_access_token(token: str, settings: Settings) -> AccessTokenClaims:
             user_id=uuid.UUID(subject),
             role=role,
             jti=jti,
-            issued_at=datetime.fromtimestamp(int(claims["iat"]), UTC),
-            expires_at=datetime.fromtimestamp(int(claims["exp"]), UTC),
+            issued_at=datetime.fromtimestamp(claims["iat"], UTC),
+            expires_at=datetime.fromtimestamp(claims["exp"], UTC),
         )
     except jwt.ExpiredSignatureError:
         raise AccessTokenExpiredError("Access token has expired") from None

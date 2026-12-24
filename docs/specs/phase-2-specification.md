@@ -63,6 +63,12 @@
 | R5-G | Meaning of `last_owner` | §5.5; ADR 0006 "User management" |
 | R5-H | Numeric edge cases and database errors | §3.2, §4; ADR 0008 "Numeric edge cases never become a 500" |
 
+### Amendment during M3 (owner review of the login implementation)
+
+| # | Topic | Resolved in |
+|---|---|---|
+| M3-1 | A changed password hash is re-verified outside the locked transaction, never under the row lock; at most 3 locked rounds, then 503 | §5.7; ADR 0006 "Login sequence" |
+
 ## 1. Scope
 
 **In scope:** authentication (login, refresh, logout, current user), role-based access
@@ -486,10 +492,21 @@ until commit, so owner rights cannot be removed halfway through.
 
 1. **Reserve** an attempt in its own short transaction, under a lock for that email and IP.
    Failed **and in-progress** attempts count; at five, the response is 429.
-2. **Verify** the password with no transaction open.
-3. **Lock** the user row and read the hash again. If it changed, **verify the password against
-   the new hash**: a hash upgrade by another correct login passes, a password reset does not.
-4. **Create** the session, clear the failed attempts and write the audit row.
+2. **Verify** the password against the hash just read, with no transaction open.
+3. **Lock** the user row `FOR NO KEY UPDATE` in a short transaction and read the hash and status
+   again. An inactive account fails (401).
+   - **Hash unchanged:** go to step 4 in this transaction.
+   - **Hash changed:** end the transaction, releasing the lock. Then **verify the password
+     against the new hash with no transaction open**: a hash upgrade by another correct login
+     passes and step 3 runs again; a password reset does not (401).
+   - **At most 3 locked rounds.** If the hash is still changing, the response is 503 with
+     nothing committed and no token.
+4. **Create** the session, clear the failed attempts and write the audit row, then issue the
+   token.
+
+- **Argon2id runs only between transactions**, never while one is open or the row is locked, so
+  slow hashing cannot hold a lock. The final locked re-read is what makes a reset or deactivation
+  impossible to bypass (ADR 0006 "Login sequence").
 
 - **Exactly five wrong passwords** can be tested per window, however many arrive together.
 - **Known trade-off:** correct logins hold a place while in progress. Six simultaneous correct
@@ -866,8 +883,10 @@ Each runs on separate database connections, **in both orders** where the order c
 order forced by holding one transaction open. A = the acting owner, B = another owner, X = a
 staff member. "Revoked" means the session can no longer be used.
 
-**Status: none of these tests exists yet.** "Prototype" records whether a throwaway script
-running the same SQL (no HTTP, CLI, browser or real password hashing) gave the expected result.
+**Status: C1 and C9 exist as application tests** (`backend/tests/test_auth_concurrency.py`,
+added in M3). The other tests in this table depend on later milestones and do not exist yet.
+"Prototype" records whether a throwaway script running the same SQL (no HTTP, CLI, browser or
+real password hashing) gave the expected result.
 
 | # | Race | Expected responses | Expected database state | Expected audit events | Prototype |
 |---|---|---|---|---|---|
