@@ -406,8 +406,12 @@ Full rules are in ADR 0006 B; the essentials:
   - refreshes are serialised per tab and across tabs (Web Locks);
   - a refresh is never retried automatically after a network error or a 500, only after the
     API's own 503, which guarantees the token was not consumed (§5.6).
-- **Audit meaning:** the replay event means "possible theft *or* a lost response", with
-  IP and User-Agent recorded.
+- **Audit meaning:** the replay event means "possible theft *or* a lost response", with the
+  client IP address recorded.
+- **No User-Agent in authentication audits:** authentication audit events, this one included,
+  record the client IP address only. The raw User-Agent header is never persisted in their
+  metadata, because it may contain a password or other sensitive text. It is not hashed,
+  truncated, partly redacted or logged instead (ADR 0006 "Audit (A11)").
 
 ### 5.3 Logout (finding 3)
 

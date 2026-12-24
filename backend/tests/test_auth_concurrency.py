@@ -120,7 +120,7 @@ async def test_c9_twenty_simultaneous_wrong_passwords_admit_exactly_five(
     for row in audit_rows(data_engine):
         assert row["entity_id"] == user_id
         assert row["user_id"] is None
-        assert set(row["new_values"]) == {"ip_address", "user_agent"}
+        assert row["new_values"] == {"ip_address": "127.0.0.1"}
 
 
 # --- Near the limit -------------------------------------------------------------------------

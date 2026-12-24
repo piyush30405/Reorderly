@@ -1,5 +1,6 @@
 """POST /auth/login: credentials, responses, audit, hashing and atomicity (ADR 0006)."""
 
+import dataclasses
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
@@ -19,6 +20,7 @@ from tests.auth_support import (
     OUTDATED_HASHER,
     PASSWORD,
     WRONG_PASSWORD,
+    add_attempts,
     attempt_rows,
     audit_rows,
     client_for,
@@ -81,7 +83,7 @@ async def test_success_is_audited_and_clears_the_reservation(
     [row] = audit_rows(data_engine)
     assert row["action"] == "auth.login_succeeded"
     assert (row["entity_type"], row["entity_id"], row["user_id"]) == ("user", user_id, user_id)
-    assert row["new_values"] == {"ip_address": "127.0.0.1", "user_agent": "TestBrowser/1.0"}
+    assert row["new_values"] == {"ip_address": "127.0.0.1"}
     assert attempt_rows(data_engine) == []
 
 
@@ -145,7 +147,7 @@ async def test_failure_is_audited_without_the_email_and_marks_the_attempt(
     assert [row["entity_id"] for row in rows] == [user_id, None]
     for row in rows:
         assert row["user_id"] is None
-        assert set(row["new_values"]) == {"ip_address", "user_agent"}
+        assert row["new_values"] == {"ip_address": "127.0.0.1"}
         # Owner decision Q3: the attempted email is never stored.
         assert "@example.com" not in json.dumps(row, default=str)
     attempts = attempt_rows(data_engine)
@@ -153,26 +155,56 @@ async def test_failure_is_audited_without_the_email_and_marks_the_attempt(
     assert all(row["failed_at"] is not None for row in attempts)
 
 
-async def test_a_credential_shaped_user_agent_is_redacted_not_a_500(
-    client: AsyncClient, app: FastAPI, data_engine: Engine
+def test_client_info_audit_context_holds_only_the_ip() -> None:
+    client = service.ClientInfo.from_peer("203.0.113.7")
+
+    assert client.audit_context() == {"ip_address": "203.0.113.7"}
+    assert [field.name for field in dataclasses.fields(client)] == ["ip"]
+
+
+# The User-Agent is free text the client controls. No filter can recognise every password,
+# so it must never be stored, whatever it contains (PR #2 security review).
+_USER_AGENTS = {
+    "plain-password": "hunter2-is-my-password",
+    "mixed-password": "Tr0ub4dor&3!xQ#9z%Lk",
+    "jwt-shaped": "curl/8.0 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJlLXZhbHVl",
+    "argon2-shaped": "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$c29tZWhhc2h2YWx1ZQ",
+    "very-long": "Mozilla/5.0 " + "A1b2C3d4" * 300 + " secret-password-at-the-end",
+    "browser": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+}
+
+
+@pytest.mark.parametrize("user_agent", _USER_AGENTS.values(), ids=_USER_AGENTS.keys())
+async def test_the_user_agent_is_never_stored_in_authentication_audit_events(
+    client: AsyncClient,
+    data_engine: Engine,
+    caplog: pytest.LogCaptureFixture,
+    user_agent: str,
 ) -> None:
     create_user(data_engine)
-    token = (await login(client)).json()["access_token"]
+    headers = {"User-Agent": user_agent}
 
-    response = await login(client, password=WRONG_PASSWORD, headers={"User-Agent": token})
+    with caplog.at_level(logging.DEBUG):
+        assert (await login(client, headers=headers)).status_code == 200
+        assert (await login(client, password=WRONG_PASSWORD, headers=headers)).status_code == 401
+        add_attempts(data_engine, 4)  # with the failure above: the limit is reached
+        assert (await login(client, headers=headers)).status_code == 429
 
-    assert response.status_code == 401
-    failed = [row for row in audit_rows(data_engine) if row["action"] == "auth.login_failed"]
-    assert failed[0]["new_values"]["user_agent"] == "[redacted]"
-
-
-async def test_a_long_user_agent_is_truncated(client: AsyncClient, data_engine: Engine) -> None:
-    create_user(data_engine)
-
-    await login(client, headers={"User-Agent": "x" * 2000})
-
-    [row] = audit_rows(data_engine)
-    assert row["new_values"]["user_agent"] == "x" * service.MAX_USER_AGENT_LENGTH
+    rows = audit_rows(data_engine)
+    assert [row["action"] for row in rows] == [
+        "auth.login_succeeded",
+        "auth.login_failed",
+        "auth.login_rate_limited",
+    ]
+    for row in rows:
+        assert row["new_values"] == {"ip_address": "127.0.0.1"}
+        stored = json.dumps(row, default=str)
+        assert user_agent not in stored
+        assert user_agent[:40] not in stored  # not even a truncated copy
+    assert user_agent not in caplog.text
 
 
 # --- Request validation ------------------------------------------------------------------------

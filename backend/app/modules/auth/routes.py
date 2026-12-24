@@ -35,9 +35,7 @@ def _public(user: service.AuthenticatedUser) -> UserPublic:
 async def login(
     body: LoginRequest, request: Request, response: Response, session: SessionDep
 ) -> LoginResponse:
-    client = service.ClientInfo.from_peer(
-        request.client.host if request.client else None, request.headers.get("User-Agent")
-    )
+    client = service.ClientInfo.from_peer(request.client.host if request.client else None)
     result = await service.login(
         session,
         request.app.state.settings,

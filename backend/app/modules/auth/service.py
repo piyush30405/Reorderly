@@ -41,15 +41,13 @@ from app.core.security import (
     verify_dummy_password,
     verify_password,
 )
-from app.modules.audit.service import AuditAction, looks_like_credential, record
+from app.modules.audit.service import AuditAction, record
 from app.modules.auth import login_attempts
 from app.modules.auth.errors import InvalidCredentialsError
 from app.modules.auth.models import User, UserRole
 
 logger = logging.getLogger(__name__)
 
-# Audit rows keep at most this much of a User-Agent header.
-MAX_USER_AGENT_LENGTH = 512
 # Used when the server cannot tell the client's address (no peer, or not an IP).
 UNKNOWN_CLIENT_IP = "0.0.0.0"
 # Locked rounds before giving up when the hash keeps changing between checks. Each change
@@ -59,28 +57,27 @@ MAX_LOCK_ROUNDS = 3
 
 @dataclass(frozen=True)
 class ClientInfo:
-    """Where a request came from. ``ip`` is always a valid, normalised IP address."""
+    """Where a request came from. ``ip`` is always a valid, normalised IP address.
+
+    The User-Agent header is deliberately not kept. It is free text the client controls, and
+    anything can end up in it, including a password typed or pasted by mistake. No filter
+    can recognise every password, so it is never stored (PR #2 security review).
+    """
 
     ip: str
-    user_agent: str | None
 
     @classmethod
-    def from_peer(cls, host: str | None, user_agent: str | None) -> "ClientInfo":
+    def from_peer(cls, host: str | None) -> "ClientInfo":
         # The direct peer only: Uvicorn runs with --no-proxy-headers (ADR 0006).
         try:
             ip = str(ipaddress.ip_address(host)) if host else UNKNOWN_CLIENT_IP
         except ValueError:
             ip = UNKNOWN_CLIENT_IP
-        return cls(ip=ip, user_agent=user_agent)
+        return cls(ip=ip)
 
     def audit_context(self) -> dict[str, Any]:
-        """Request metadata for authentication audit events (the allowlisted fields only)."""
-        user_agent = self.user_agent
-        if user_agent is not None:
-            user_agent = user_agent[:MAX_USER_AGENT_LENGTH]
-            if looks_like_credential(user_agent):
-                user_agent = "[redacted]"
-        return {"ip_address": self.ip, "user_agent": user_agent}
+        """Request metadata for authentication audit events: the client IP only."""
+        return {"ip_address": self.ip}
 
 
 @dataclass(frozen=True)

@@ -45,7 +45,7 @@ async def test_the_sixth_attempt_after_five_failures_is_refused_with_retry_after
     assert 899 <= int(refused.headers["Retry-After"]) <= 900
     [limited] = [r for r in audit_rows(data_engine) if r["action"] == "auth.login_rate_limited"]
     assert limited["entity_id"] == user_id
-    assert set(limited["new_values"]) == {"ip_address", "user_agent"}
+    assert limited["new_values"] == {"ip_address": "127.0.0.1"}
     assert len(attempt_rows(data_engine)) == 5  # a refused request reserves nothing
 
 

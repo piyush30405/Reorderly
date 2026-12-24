@@ -54,9 +54,10 @@ class AuditAction(StrEnum):
     PRODUCT_REACTIVATED = "product.reactivated"
 
 
-# Authentication events record the client IP and User-Agent (ADR 0006 "Audit (A11)").
-# Never the attempted email (owner decision Q3), never a password or token.
-_REQUEST_CONTEXT = frozenset({"ip_address", "user_agent"})
+# Authentication events record the client IP address only (ADR 0006 "Audit (A11)"). Never
+# the raw User-Agent header (it may contain a password), never the attempted email (owner
+# decision Q3), never a password or token.
+_REQUEST_CONTEXT = frozenset({"ip_address"})
 _USER_FIELDS = frozenset({"full_name", "email", "role", "is_active"})
 _CATEGORY_FIELDS = frozenset({"name", "expiry_warning_days"})
 _PRODUCT_FIELDS = frozenset(

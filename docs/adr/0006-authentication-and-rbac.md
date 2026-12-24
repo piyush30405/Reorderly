@@ -279,8 +279,9 @@ your explicit approval and is not proposed.
 
 - **Not distinguishable from theft.** The server cannot tell a lost response from a stolen
   token, so `auth.refresh_reuse_detected` is documented as meaning "possible token theft
-  *or* a lost refresh response". The audit row records the client IP and User-Agent for
-  triage.
+  *or* a lost refresh response". For triage, the audit row records the client IP address
+  only. Like every authentication audit event, it never stores the raw User-Agent header,
+  in the audit metadata or in the logs (see "Audit (A11)").
 - **The frontend reduces how often this happens:**
   - an in-flight refresh is never aborted (no `AbortSignal`, not cancelled on navigation
     or unmount);
@@ -655,8 +656,11 @@ do their own work.
 
 `audit_logs` rows are written in the **same transaction** as the change they describe,
 and the application never updates or deletes them. Passwords, password hashes and tokens
-are never recorded. Authentication events record the client IP and User-Agent in
-`new_values`.
+are never recorded. Authentication audit events record the client IP address only, in
+`new_values`. Raw User-Agent headers must not be stored in authentication audit metadata
+because they may contain passwords or other sensitive information. The header is not kept
+in any other form either: not hashed, truncated or partly redacted, and not logged instead.
+This applies to every authentication event, including `auth.refresh_reuse_detected` (M4).
 
 | Area | Actions |
 |---|---|

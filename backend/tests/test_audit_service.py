@@ -222,7 +222,7 @@ async def test_values_are_converted_without_losing_precision(
         db_session,
         action=AuditAction.AUTH_LOGIN_SUCCEEDED,
         entity_type="user",
-        new_values={"ip_address": ip_address("203.0.113.7"), "user_agent": "Mozilla/5.0"},
+        new_values={"ip_address": ip_address("203.0.113.7")},
     )
     await db_session.commit()
 
@@ -231,7 +231,7 @@ async def test_values_are_converted_without_losing_precision(
         {"selling_price": "45.00", "reorder_level": "0.750"},
     ]
     assert _committed(data_engine, "new_values") == [
-        {"ip_address": "203.0.113.7", "user_agent": "Mozilla/5.0"},
+        {"ip_address": "203.0.113.7"},
         {"category_id": str(category), "unit": "KG", "description": None},
     ]
 
@@ -323,8 +323,8 @@ async def test_unsupported_values_are_refused(
 @pytest.mark.parametrize(
     ("action", "values"),
     [
-        (AuditAction.AUTH_LOGOUT, {"user_agent": JWT}),
-        (AuditAction.AUTH_LOGOUT, {"user_agent": f"curl/8.0 Bearer {JWT}"}),
+        (AuditAction.USER_UPDATED, {"full_name": JWT}),
+        (AuditAction.PRODUCT_UPDATED, {"description": f"see Bearer {JWT}"}),
         (AuditAction.USER_UPDATED, {"full_name": ARGON2_HASH}),
     ],
     ids=["jwt", "jwt-inside-text", "argon2-hash"],
@@ -389,6 +389,25 @@ def test_every_action_has_an_allowlist_without_secret_keys() -> None:
         assert not {key for key in ALLOWED_KEYS[action] if "email" in key}
 
 
+_AUTHENTICATION_EVENTS = [
+    AuditAction.AUTH_LOGIN_SUCCEEDED,
+    AuditAction.AUTH_LOGIN_FAILED,
+    AuditAction.AUTH_LOGIN_RATE_LIMITED,
+    AuditAction.AUTH_LOGOUT,
+    AuditAction.AUTH_REFRESH_REUSE_DETECTED,
+]
+
+
+@pytest.mark.parametrize("action", _AUTHENTICATION_EVENTS, ids=lambda action: action.value)
+async def test_authentication_events_refuse_a_user_agent(
+    db_session: AsyncSession, action: AuditAction
+) -> None:
+    # ADR 0006 "Audit (A11)": the raw User-Agent may contain a password, so the allowlist
+    # itself refuses it for every authentication event, not only today's callers.
+    assert "user_agent" not in ALLOWED_KEYS[action]
+    await _assert_refused(db_session, ValueError, {"user_agent": "Mozilla/5.0"}, action)
+
+
 @pytest.mark.parametrize(
     "key",
     [
@@ -427,7 +446,6 @@ def test_an_allowlist_admitting_a_secret_key_is_refused_at_import(
 # Representative payloads built only from documented fields; every action must accept them.
 _SAMPLE_VALUES: dict[str, Any] = {
     "ip_address": ip_address("198.51.100.4"),
-    "user_agent": "Mozilla/5.0 (X11; Linux x86_64)",
     "token_state": "used",
     "via": "cli",
     "sessions_revoked": 2,
