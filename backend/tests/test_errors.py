@@ -1,5 +1,8 @@
 """Structured error envelope (NFR-01)."""
 
+from typing import ClassVar
+
+import pytest
 from fastapi import FastAPI, status
 
 from app.core.errors import AppError
@@ -9,6 +12,12 @@ from tests.conftest import ClientFactory
 class _ConflictForTest(AppError):
     status_code = status.HTTP_409_CONFLICT
     code = "test_conflict"
+
+
+class _UnavailableForTest(AppError):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "service_unavailable"
+    headers: ClassVar = {"Retry-After": "1"}
 
 
 def _add_test_routes(app: FastAPI) -> None:
@@ -23,6 +32,14 @@ def _add_test_routes(app: FastAPI) -> None:
     @app.get("/_test/conflict")
     async def conflict() -> None:
         raise _ConflictForTest("Simulated domain conflict", details={"field": "quantity"})
+
+    @app.get("/_test/headers")
+    async def with_headers() -> None:
+        raise _ConflictForTest("Too soon", headers={"Retry-After": "7"})
+
+    @app.get("/_test/class-headers")
+    async def with_class_headers() -> None:
+        raise _UnavailableForTest("Busy")
 
 
 def _assert_envelope(body: dict, code: str) -> None:
@@ -73,3 +90,27 @@ async def test_unhandled_exception_returns_500_without_internals(
     assert response.status_code == 500
     _assert_envelope(response.json(), "internal_error")
     assert "internal detail" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("path", "status_code", "retry_after"),
+    [("/_test/headers", 409, "7"), ("/_test/class-headers", 503, "1")],
+)
+async def test_app_error_headers_reach_the_response(
+    make_client: ClientFactory, path: str, status_code: int, retry_after: str
+) -> None:
+    _, client = await make_client(configure=_add_test_routes)
+
+    response = await client.get(path)
+
+    assert response.status_code == status_code
+    assert response.headers["Retry-After"] == retry_after
+
+
+async def test_app_error_without_headers_adds_none(make_client: ClientFactory) -> None:
+    _, client = await make_client(configure=_add_test_routes)
+
+    response = await client.get("/_test/conflict")
+
+    assert "Retry-After" not in response.headers
+    assert AppError.headers is None

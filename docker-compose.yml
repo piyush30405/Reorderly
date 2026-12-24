@@ -61,6 +61,18 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      # Authentication and store settings (docs/adr/0006, 0007). Defaults match the
+      # application's own defaults and .env.example.
+      # Empty means unset: in development the backend then generates a key per process.
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      JWT_ACCESS_TOKEN_TTL_SECONDS: ${JWT_ACCESS_TOKEN_TTL_SECONDS:-900}
+      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-7}
+      # false is for local development only; the backend refuses it when ENVIRONMENT=production.
+      REFRESH_COOKIE_SECURE: ${REFRESH_COOKIE_SECURE:-true}
+      LOGIN_MAX_FAILED_ATTEMPTS: ${LOGIN_MAX_FAILED_ATTEMPTS:-5}
+      LOGIN_ATTEMPT_WINDOW_SECONDS: ${LOGIN_ATTEMPT_WINDOW_SECONDS:-900}
+      STORE_TIMEZONE: ${STORE_TIMEZONE:-Asia/Kolkata}
+      STORE_CURRENCY: ${STORE_CURRENCY:-INR}
       # Bind mounts from Windows/macOS hosts need polling for --reload to notice changes.
       WATCHFILES_FORCE_POLLING: ${WATCHFILES_FORCE_POLLING:-true}
     # Apply migrations (retrying while the database starts), then serve. If the database

@@ -18,7 +18,7 @@ store's records.
 | Phase | Scope | State |
 |---|---|---|
 | 1 | Foundation and Docker environment | **Complete** |
-| 2 | Authentication and product catalogue | Not started |
+| 2 | Authentication and product catalogue | **In progress** |
 | 3 | Inventory batches and goods receiving | Not started |
 | 4 | POS, simulated payments, FEFO and approvals | Not started |
 | 5 | FreshGuard and notifications | Not started |
@@ -27,8 +27,18 @@ store's records.
 | 8 | Dashboard analytics and integration | Not started |
 | 9 | Automated testing, documentation and deployment | Not started |
 
-Phase 1 delivers the running skeleton only: no business features or business tables yet.
-Every navigation page in the UI is an explicit "Not implemented yet" placeholder.
+Phase 1 delivered the running skeleton. Phase 2 has so far added, in the backend only:
+
+- the authentication and audit tables (migration `0002`: users, refresh-token families and
+  refresh tokens, login attempts, audit log; the refresh-token tables are not used yet);
+- sign-in (`POST /api/v1/auth/login`) with short-lived access tokens, `GET /api/v1/auth/me`,
+  and role checks that re-read the user from the database on every request;
+- an audit log of authentication events;
+- the `create-owner` command for the first owner account (see "First-time setup" below).
+
+Not built yet: session refresh and logout, user management, the product catalogue, and the
+web sign-in page. Every navigation page in the UI is still an explicit "Not implemented yet"
+placeholder.
 
 ## Stack
 
@@ -108,6 +118,31 @@ run at startup, apply them once the database is back:
 ```bash
 docker compose exec backend alembic upgrade head
 ```
+
+### First-time setup: create the owner account
+
+A new database has no accounts, and there is no default user or password. Once the stack
+is up and `GET /api/v1/health/ready` returns 200, create the first owner:
+
+```bash
+docker compose exec backend python -m app.modules.auth.cli create-owner --email owner@example.com --name "Store Owner"
+```
+
+Enter the password twice when prompted (12–128 characters; input is hidden). For scripted
+setups, add `--password-stdin` and pipe the password in on one line (use
+`docker compose exec -T` so Compose passes the pipe through). The password is never
+accepted as a command-line argument.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Owner created, or an active owner already exists (nothing changed; safe to re-run) |
+| `1` | Invalid options, name or email; the email belongs to an existing account; the password is invalid, empty or the two entries differ; or aborted (Ctrl-C or end of input). Nothing changed |
+| `2` | Invalid configuration (including a malformed `DATABASE_URL`), database unreachable or not migrated, lock not obtained in time (another account change in progress), another database error, or an unexpected error. Nothing changed; fix the cause and try again |
+
+The command only ever creates one new account and never changes existing ones. Rules and
+design: [ADR 0006](docs/adr/0006-authentication-and-rbac.md), "Owner bootstrap and first
+login". The web sign-in page is not built yet; for now, sign in through the API
+(`POST /api/v1/auth/login`, also available in the Swagger UI).
 
 ## Running tests
 

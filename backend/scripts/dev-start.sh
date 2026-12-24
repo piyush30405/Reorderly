@@ -31,4 +31,6 @@ until alembic upgrade head; do
   sleep "$retry_delay"
 done
 
-exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app
+# --no-proxy-headers: the client IP is always the direct peer, so a forged X-Forwarded-For
+# can never reach the login limiter or the audit log (docs/adr/0006, specification 9.1).
+exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers --reload --reload-dir app

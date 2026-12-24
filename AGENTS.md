@@ -8,9 +8,12 @@ specific notes; if anything here seems to conflict with them, they win.
 
 ## Current phase
 
-Phase 1 (foundation) is complete. **Do not start the next phase without the owner's
-explicit approval.** Record technical decisions as ADRs in [`docs/adr/`](docs/adr/README.md);
-do not edit `CLAUDE.md` or `docs/SRS.md` to record them.
+Phase 1 (foundation) is complete. Phase 2 (authentication and product catalogue) is approved
+by the owner and in progress, milestone by milestone, as set out in
+[`docs/specs/phase-2-specification.md`](docs/specs/phase-2-specification.md); it is not
+complete. **Do not start the next phase without the owner's explicit approval.** Record
+technical decisions as ADRs in [`docs/adr/`](docs/adr/README.md); do not edit `CLAUDE.md` or
+`docs/SRS.md` to record them.
 
 ## How to run things
 
