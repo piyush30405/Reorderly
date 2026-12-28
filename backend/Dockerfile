@@ -30,7 +30,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY --chown=app:app . .
 USER app
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+# --no-proxy-headers: the client IP is always the direct peer (docs/adr/0006).
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers", "--reload"]
 
 
 # Runtime image: production dependencies only, code copied in.
@@ -42,4 +43,5 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY --chown=app:app . .
 USER app
 EXPOSE 8000
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+# --no-proxy-headers until Phase 9 puts a trusted reverse proxy in front (docs/adr/0006).
+CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers"]

@@ -5,8 +5,14 @@ database URL is assembled like the application's: from the ``POSTGRES_*`` connec
 with ``TEST_POSTGRES_DB`` as the database name (``TEST_DATABASE_URL`` is an optional
 full-URL override). The suite refuses to run against a database whose name does not end
 in ``_test`` because it migrates the schema down and up.
+
+Tests that change the schema use a second database (``..._migrations_test``), so the main
+test database is migrated once per session and never downgraded afterwards. Its tables are
+emptied before every test (Phase 2 specification, section 11). The suite runs serially: the
+databases are shared, so pytest-xdist workers are refused.
 """
 
+import functools
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from typing import Any
@@ -15,15 +21,37 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
-from sqlalchemy import create_engine, text
+from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from alembic import command
 from app.core.config import Settings
-from app.core.migrations import alembic_config
+from app.core.migrations import alembic_config, expected_head_revisions
 from app.main import create_app
+
+TEST_JWT_SECRET = "test-only-jwt-secret-key-never-use-outside-tests"
+
+# Emptied before every test. Migration 0003 (milestone M7) adds the product tables and a
+# snapshot that restores the seeded categories.
+DATA_TABLES = (
+    "audit_logs",
+    "login_attempts",
+    "refresh_tokens",
+    "refresh_token_families",
+    "users",
+)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        pytest.exit(
+            "Running under pytest-xdist is not supported: the tests share their databases. "
+            "Run the suite serially.",
+            returncode=2,
+        )
 
 
 def _test_database_url() -> URL:
@@ -83,6 +111,7 @@ def settings_for(url: URL, **overrides: Any) -> Settings:
     """Settings pointing at ``url``, passed as separate parts (like production config)."""
     values: dict[str, Any] = {
         "environment": "test",
+        "jwt_secret_key": TEST_JWT_SECRET,
         "postgres_host": url.host,
         "postgres_port": url.port or 5432,
         "postgres_user": url.username,
@@ -99,9 +128,7 @@ def run_alembic(database_url: URL, action: str, target: str) -> None:
     getattr(command, action)(config, target)
 
 
-@pytest.fixture(scope="session")
-def test_database_url() -> URL:
-    url = _test_database_url()
+def _provision(url: URL) -> URL:
     try:
         ensure_test_database_exists(url)
     except SQLAlchemyError as exc:
@@ -113,12 +140,79 @@ def test_database_url() -> URL:
     return url
 
 
+@pytest.fixture(scope="session")
+def test_database_url() -> URL:
+    return _provision(_test_database_url())
+
+
+@pytest.fixture(scope="session")
+def migrations_database_url(test_database_url: URL) -> URL:
+    """The database for schema-changing tests. Leave it at head after changing it."""
+    name = (test_database_url.database or "").removesuffix("_test")
+    return _provision(test_database_url.set(database=f"{name}_migrations_test"))
+
+
 @pytest.fixture(scope="session", autouse=True)
 def migrated_database(test_database_url: URL) -> Iterator[None]:
     """Start every session from a clean schema at the migration head."""
     run_alembic(test_database_url, "downgrade", "base")
     run_alembic(test_database_url, "upgrade", "head")
     yield
+
+
+@functools.cache
+def _code_head_revisions() -> list[str]:
+    # Reading the migration scripts takes about 30 ms; they cannot change during a run.
+    return list(expected_head_revisions())
+
+
+def reset_data_tables(engine: Engine) -> None:
+    """Empty the data tables, refusing anything but a fully migrated ``*_test`` database.
+
+    The checks run every time. TRUNCATE itself (about 10 ms, mostly creating new table
+    files) is skipped when every table is already empty, which is the case before most
+    tests; the result is the same clean state either way.
+    """
+    with engine.begin() as conn:
+        name = conn.execute(text("SELECT current_database()")).scalar_one()
+        if not name.endswith("_test"):
+            raise RuntimeError(f"Refusing to truncate {name!r}: name must end in '_test'.")
+        current = sorted(conn.execute(text("SELECT version_num FROM alembic_version")).scalars())
+        if current != _code_head_revisions():
+            raise RuntimeError(
+                f"Refusing to truncate {name!r}: it is at revision {current}, not at head."
+            )
+        # A test that leaked an open transaction fails here instead of hanging the suite.
+        conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+        has_rows = " OR ".join(f"EXISTS (SELECT 1 FROM {table})" for table in DATA_TABLES)
+        if conn.execute(text(f"SELECT {has_rows}")).scalar_one():
+            conn.execute(text(f"TRUNCATE {', '.join(DATA_TABLES)} RESTART IDENTITY CASCADE"))
+
+
+@pytest.fixture(scope="session")
+def data_engine(test_database_url: URL, migrated_database: None) -> Iterator[Engine]:
+    engine = create_engine(test_database_url)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def clean_database(data_engine: Engine) -> None:
+    """Reset *before* each test, so a crashed test cannot leak state into the next."""
+    reset_data_tables(data_engine)
+
+
+@pytest.fixture
+async def db_session(test_database_url: URL) -> AsyncIterator[AsyncSession]:
+    """A session on the data-test database, configured like the application's."""
+    engine = create_async_engine(test_database_url, poolclass=NullPool)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False, autoflush=False) as session:
+            yield session
+    finally:
+        await engine.dispose()
 
 
 @pytest.fixture

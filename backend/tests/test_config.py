@@ -101,6 +101,7 @@ def test_rejects_database_url_without_psycopg_driver() -> None:
 def test_reads_settings_from_environment(clean_database_env: pytest.MonkeyPatch) -> None:
     clean_database_env.setenv("DATABASE_URL", "postgresql+psycopg://u:p@db:5432/reorderly")
     clean_database_env.setenv("ENVIRONMENT", "production")
+    clean_database_env.setenv("JWT_SECRET_KEY", "k" * 32)
 
     settings = Settings()
 

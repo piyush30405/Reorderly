@@ -10,10 +10,11 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Request, Response, status
 
 from app.core.database import DatabaseDep
+from app.core.json_body import DecimalJSONRoute
 from app.modules.health.schemas import LivenessResponse, ReadinessResponse
 from app.modules.health.service import check_readiness
 
-router = APIRouter(prefix="/health", tags=["health"])
+router = APIRouter(prefix="/health", tags=["health"], route_class=DecimalJSONRoute)
 
 
 @router.get("", response_model=LivenessResponse)

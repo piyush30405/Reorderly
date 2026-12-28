@@ -36,11 +36,28 @@ class AppError(Exception):
 
     status_code: int = status.HTTP_400_BAD_REQUEST
     code: str = "bad_request"
+    # Response headers, e.g. Retry-After. Carried on the error because headers set on the
+    # route's Response object are discarded when it raises.
+    headers: dict[str, str] | None = None
 
-    def __init__(self, message: str, *, details: Any = None) -> None:
+    def __init__(
+        self, message: str, *, details: Any = None, headers: dict[str, str] | None = None
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.details = details
+        if headers is not None:
+            self.headers = headers
+
+
+class ServiceUnavailableError(AppError):
+    """A database lock was not obtained in time: nothing was changed, so retrying is safe."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "service_unavailable"
+
+    def __init__(self, message: str = "The server is busy. Please try again.") -> None:
+        super().__init__(message, headers={"Retry-After": "1"})
 
 
 def _envelope(status_code: int, code: str, message: str, details: Any = None) -> JSONResponse:
@@ -50,7 +67,10 @@ def _envelope(status_code: int, code: str, message: str, details: Any = None) ->
 
 async def _app_error_handler(_: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, AppError)
-    return _envelope(exc.status_code, exc.code, exc.message, exc.details)
+    response = _envelope(exc.status_code, exc.code, exc.message, exc.details)
+    if exc.headers:
+        response.headers.update(exc.headers)
+    return response
 
 
 async def _http_exception_handler(_: Request, exc: Exception) -> JSONResponse:
