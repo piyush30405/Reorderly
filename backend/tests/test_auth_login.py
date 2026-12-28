@@ -5,6 +5,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Callable
 
+import psycopg
 import pytest
 from argon2 import PasswordHasher
 from fastapi import FastAPI
@@ -356,3 +357,61 @@ async def test_no_password_or_token_reaches_the_logs(
     assert WRONG_PASSWORD not in caplog.text
     assert token not in caplog.text
     assert token.split(".")[2] not in caplog.text  # not even the signature
+
+
+# Values that appear only as bound parameters of the statements below, so finding any of them
+# in a log or a response means SQLAlchemy put the parameters into an error message.
+_SENSITIVE_EMAIL = "sensitive.owner@example.com"
+_SENSITIVE_IP = "203.0.113.77"
+
+
+@pytest.mark.parametrize(
+    "failing_statement",
+    [
+        "INSERT INTO login_attempts",  # reserve: email and IP
+        "UPDATE users SET password_hash",  # the hash upgrade: the new Argon2id hash
+        "DELETE FROM login_attempts",  # clearing after success: email and IP
+    ],
+    ids=["reserve", "hash-upgrade", "clear-attempts"],
+)
+async def test_an_unexpected_database_error_never_exposes_bound_parameters(
+    app: FastAPI,
+    data_engine: Engine,
+    caplog: pytest.LogCaptureFixture,
+    failing_statement: str,
+) -> None:
+    create_user(data_engine, email=_SENSITIVE_EMAIL, password_hash=OUTDATED_HASHER.hash(PASSWORD))
+
+    # Simulates the driver failing while executing the statement (a dropped connection, for
+    # example). "do_execute" runs where the real cursor.execute() would, so SQLAlchemy wraps
+    # this error exactly as it wraps one from the database. Other statements run normally
+    # (returning None lets the dialect execute them).
+    def fail(_cursor: object, statement: str, *_rest: object) -> None:
+        if " ".join(statement.split()).startswith(failing_statement):
+            raise psycopg.OperationalError("simulated database failure")
+
+    sync_engine = app.state.database.engine.sync_engine
+    event.listen(sync_engine, "do_execute", fail)
+    try:
+        with caplog.at_level(logging.DEBUG):
+            async with client_for(app, ip=_SENSITIVE_IP) as http:
+                response = await login(http, email=_SENSITIVE_EMAIL)
+    finally:
+        event.remove(sync_engine, "do_execute", fail)
+
+    assert response.status_code == 500
+    assert response.json() == {
+        "error": {
+            "code": "internal_error",
+            "message": "An unexpected error occurred",
+            "details": None,
+        }
+    }
+    # The failure went through SQLAlchemy and was logged, with its parameters withheld.
+    assert "simulated database failure" in caplog.text
+    assert "SQL parameters hidden" in caplog.text
+    for exposed in (caplog.text, response.text):
+        assert _SENSITIVE_EMAIL not in exposed
+        assert _SENSITIVE_IP not in exposed
+        assert "$argon2" not in exposed
+        assert PASSWORD not in exposed

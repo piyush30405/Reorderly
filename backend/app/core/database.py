@@ -24,6 +24,9 @@ class Database:
         self.engine: AsyncEngine = create_async_engine(
             settings.sqlalchemy_database_url,
             echo=settings.database_echo,
+            # Keep bound parameters (password hashes, emails, IPs) out of error messages
+            # and therefore out of the logs.
+            hide_parameters=True,
             pool_size=settings.database_pool_size,
             pool_pre_ping=True,
             connect_args={"connect_timeout": settings.database_connect_timeout_seconds},
