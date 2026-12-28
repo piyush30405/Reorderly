@@ -60,6 +60,19 @@ class ServiceUnavailableError(AppError):
         super().__init__(message, headers={"Retry-After": "1"})
 
 
+class NotFoundError(AppError):
+    """The requested resource does not exist.
+
+    The message names the kind of resource only, never the identifier that was requested.
+    """
+
+    status_code = status.HTTP_404_NOT_FOUND
+    code = "not_found"
+
+    def __init__(self, resource: str = "Resource") -> None:
+        super().__init__(f"{resource} not found.")
+
+
 def _envelope(status_code: int, code: str, message: str, details: Any = None) -> JSONResponse:
     body = ErrorResponse(error=ErrorBody(code=code, message=message, details=details))
     return JSONResponse(status_code=status_code, content=jsonable_encoder(body))

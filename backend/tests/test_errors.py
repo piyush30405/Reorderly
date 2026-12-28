@@ -5,7 +5,7 @@ from typing import ClassVar
 import pytest
 from fastapi import FastAPI, status
 
-from app.core.errors import AppError
+from app.core.errors import AppError, NotFoundError
 from tests.conftest import ClientFactory
 
 
@@ -40,6 +40,10 @@ def _add_test_routes(app: FastAPI) -> None:
     @app.get("/_test/class-headers")
     async def with_class_headers() -> None:
         raise _UnavailableForTest("Busy")
+
+    @app.get("/_test/missing/{item_id}")
+    async def missing(item_id: str) -> None:
+        raise NotFoundError("Product")
 
 
 def _assert_envelope(body: dict, code: str) -> None:
@@ -105,6 +109,20 @@ async def test_app_error_headers_reach_the_response(
 
     assert response.status_code == status_code
     assert response.headers["Retry-After"] == retry_after
+
+
+async def test_not_found_error_is_a_structured_404_that_names_no_id(
+    make_client: ClientFactory,
+) -> None:
+    _, client = await make_client(configure=_add_test_routes)
+
+    response = await client.get("/_test/missing/secret-id-1234")
+
+    assert response.status_code == 404
+    body = response.json()
+    _assert_envelope(body, "not_found")
+    assert body["error"] == {"code": "not_found", "message": "Product not found.", "details": None}
+    assert "secret-id-1234" not in response.text
 
 
 async def test_app_error_without_headers_adds_none(make_client: ClientFactory) -> None:

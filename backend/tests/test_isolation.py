@@ -8,6 +8,7 @@ from sqlalchemy.pool import NullPool
 
 from app.modules.auth.models import User, UserRole
 from tests import conftest
+from tests.catalogue_support import SRS_DEFAULT_WINDOWS
 from tests.conftest import run_alembic
 
 
@@ -73,15 +74,6 @@ def test_reset_refuses_an_empty_category_snapshot(data_engine: Engine) -> None:
 
 
 # --- The category snapshot (specification 11, step 2) ----------------------------------------
-
-SRS_DEFAULT_WINDOWS = {
-    "Dairy": 2,
-    "Bakery": 1,
-    "Fruits and vegetables": 2,
-    "Packaged food": 7,
-    "Frozen food": 14,
-    "Other": 7,
-}
 
 
 def test_the_category_snapshot_holds_the_srs_defaults(
