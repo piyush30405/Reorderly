@@ -8,20 +8,21 @@ in ``_test`` because it migrates the schema down and up.
 
 Tests that change the schema use a second database (``..._migrations_test``), so the main
 test database is migrated once per session and never downgraded afterwards. Its tables are
-emptied before every test (Phase 2 specification, section 11). The suite runs serially: the
+emptied before every test and the seeded product categories restored from a snapshot, with
+their original ids (Phase 2 specification, section 11). The suite runs serially: the
 databases are shared, so pytest-xdist workers are refused.
 """
 
 import functools
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -34,15 +35,26 @@ from app.main import create_app
 
 TEST_JWT_SECRET = "test-only-jwt-secret-key-never-use-outside-tests"
 
-# Emptied before every test. Migration 0003 (milestone M7) adds the product tables and a
-# snapshot that restores the seeded categories.
+# Emptied before every test (specification 11, step 3). product_categories is then refilled
+# from the session's snapshot of the rows migration 0003 seeded.
 DATA_TABLES = (
     "audit_logs",
     "login_attempts",
     "refresh_tokens",
     "refresh_token_families",
+    "products",
+    "product_categories",
     "users",
 )
+
+CATEGORY_COLUMNS = ("id", "name", "expiry_warning_days", "created_at", "updated_at")
+_SELECT_CATEGORIES = text(f"SELECT {', '.join(CATEGORY_COLUMNS)} FROM product_categories")
+_INSERT_CATEGORY = text(
+    f"INSERT INTO product_categories ({', '.join(CATEGORY_COLUMNS)}) "
+    f"VALUES ({', '.join(':' + column for column in CATEGORY_COLUMNS)})"
+)
+
+CategorySnapshot = Sequence[Mapping[str, Any]]
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -166,12 +178,21 @@ def _code_head_revisions() -> list[str]:
     return list(expected_head_revisions())
 
 
-def reset_data_tables(engine: Engine) -> None:
-    """Empty the data tables, refusing anything but a fully migrated ``*_test`` database.
+def read_categories(conn: Connection) -> list[dict[str, Any]]:
+    """Every ``product_categories`` row, all columns, sorted by id (in Python, so the order
+    is the same one ``reset_data_tables`` sorts the snapshot into)."""
+    rows = (dict(row) for row in conn.execute(_SELECT_CATEGORIES).mappings())
+    return sorted(rows, key=lambda row: row["id"])
+
+
+def reset_data_tables(engine: Engine, categories: CategorySnapshot) -> None:
+    """Empty the data tables and restore ``categories``, refusing anything but a fully
+    migrated ``*_test`` database.
 
     The checks run every time. TRUNCATE itself (about 10 ms, mostly creating new table
-    files) is skipped when every table is already empty, which is the case before most
-    tests; the result is the same clean state either way.
+    files) is skipped when the data tables are already empty and the categories are exactly
+    the snapshot, which is the case before most tests; the result is the same clean state
+    either way.
     """
     with engine.begin() as conn:
         name = conn.execute(text("SELECT current_database()")).scalar_one()
@@ -182,11 +203,19 @@ def reset_data_tables(engine: Engine) -> None:
             raise RuntimeError(
                 f"Refusing to truncate {name!r}: it is at revision {current}, not at head."
             )
+        if not categories:
+            # Restoring nothing would leave every later test without the seeded categories.
+            raise RuntimeError("Refusing to reset: the category snapshot is empty.")
         # A test that leaked an open transaction fails here instead of hanging the suite.
         conn.execute(text("SET LOCAL lock_timeout = '5s'"))
-        has_rows = " OR ".join(f"EXISTS (SELECT 1 FROM {table})" for table in DATA_TABLES)
-        if conn.execute(text(f"SELECT {has_rows}")).scalar_one():
+        others = [table for table in DATA_TABLES if table != "product_categories"]
+        has_rows = " OR ".join(f"EXISTS (SELECT 1 FROM {table})" for table in others)
+        snapshot = sorted((dict(row) for row in categories), key=lambda row: row["id"])
+        if conn.execute(text(f"SELECT {has_rows}")).scalar_one() or (
+            read_categories(conn) != snapshot
+        ):
             conn.execute(text(f"TRUNCATE {', '.join(DATA_TABLES)} RESTART IDENTITY CASCADE"))
+            conn.execute(_INSERT_CATEGORY, snapshot)
 
 
 @pytest.fixture(scope="session")
@@ -198,10 +227,24 @@ def data_engine(test_database_url: URL, migrated_database: None) -> Iterator[Eng
         engine.dispose()
 
 
+@pytest.fixture(scope="session")
+def category_snapshot(data_engine: Engine) -> CategorySnapshot:
+    """The categories migration 0003 seeded, read once the data database reaches head.
+
+    Taken before the first test's reset (every test's ``clean_database`` depends on it), so
+    it holds the seeded rows exactly, ids and timestamps included (specification 11, step 2).
+    """
+    with data_engine.connect() as conn:
+        rows = read_categories(conn)
+    if not rows:
+        pytest.exit("product_categories is empty at head: migration 0003 seeds it.", returncode=2)
+    return tuple(rows)
+
+
 @pytest.fixture(autouse=True)
-def clean_database(data_engine: Engine) -> None:
+def clean_database(data_engine: Engine, category_snapshot: CategorySnapshot) -> None:
     """Reset *before* each test, so a crashed test cannot leak state into the next."""
-    reset_data_tables(data_engine)
+    reset_data_tables(data_engine, category_snapshot)
 
 
 @pytest.fixture
