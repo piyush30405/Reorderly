@@ -1,6 +1,7 @@
 """Migration history integrity, checked against real PostgreSQL."""
 
 import asyncio
+import io
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
@@ -370,6 +371,88 @@ def test_downgrade_from_0003_removes_the_catalogue_but_keeps_pg_trgm(
         assert _seeded_categories(sync_engine) == SRS_DEFAULT_WINDOWS
     finally:
         run_alembic(migrations_database_url, "upgrade", "head")
+
+
+_TRIGRAM_INDEX_OPCLASSES = text(
+    "SELECT i.relname, am.amname, n.nspname, oc.opcname FROM pg_index x "
+    "JOIN pg_class i ON i.oid = x.indexrelid "
+    "JOIN pg_am am ON am.oid = i.relam "
+    "JOIN pg_opclass oc ON oc.oid = x.indclass[0] "
+    "JOIN pg_namespace n ON n.oid = oc.opcnamespace "
+    "WHERE i.relname IN ('ix_products_name_trgm', 'ix_products_sku_trgm')"
+)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    ["trgm_elsewhere", "Trgm Elsewhere", ":probe", "trgm%s"],
+    ids=["plain", "quoted", "colon", "percent"],
+)
+def test_pg_trgm_outside_the_search_path_is_found_through_its_own_schema(
+    migrations_database_url: URL, sync_engine: Engine, schema: str
+) -> None:
+    # Some managed databases already have pg_trgm in a dedicated schema. 0003 must find
+    # gin_trgm_ops there instead of relying on the search path (PR #3 review, P2-1). The
+    # quoted name proves the schema identifier is quoted, not pasted in as written; the
+    # colon name proves it is not parsed as a SQLAlchemy bind parameter (review P3-1), and
+    # the percent name that psycopg does not rewrite it as a placeholder.
+    quoted = '"' + schema.replace('"', '""') + '"'
+
+    def ddl(conn: Connection, sql: str) -> None:
+        # Raw and parameterless, like the migration: text() would parse ":probe", and
+        # psycopg would rewrite "%s".
+        conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
+
+    narrow_path = migrations_database_url.update_query_dict({"options": "-c search_path=public"})
+    try:
+        run_alembic(migrations_database_url, "downgrade", "0002")
+        with sync_engine.begin() as conn:
+            ddl(conn, "DROP EXTENSION IF EXISTS pg_trgm")
+            ddl(conn, f"CREATE SCHEMA {quoted}")
+            ddl(conn, f"CREATE EXTENSION pg_trgm SCHEMA {quoted}")
+        narrow = create_engine(narrow_path)
+        try:
+            with narrow.connect() as conn:
+                searched = conn.execute(text("SELECT current_schemas(false)")).scalar_one()
+        finally:
+            narrow.dispose()
+        assert schema not in searched
+
+        run_alembic(narrow_path, "upgrade", "0003")
+
+        assert _current_revisions(sync_engine) == ["0003"]
+        assert _schema_objects(sync_engine) == EVERYTHING_0003
+        with sync_engine.connect() as conn:
+            opclasses = {row[0]: tuple(row[1:]) for row in conn.execute(_TRIGRAM_INDEX_OPCLASSES)}
+        assert opclasses == {
+            "ix_products_name_trgm": ("gin", schema, "gin_trgm_ops"),
+            "ix_products_sku_trgm": ("gin", schema, "gin_trgm_ops"),
+        }
+    finally:
+        run_alembic(migrations_database_url, "downgrade", "0002")
+        with sync_engine.begin() as conn:
+            ddl(conn, "DROP EXTENSION IF EXISTS pg_trgm")
+            ddl(conn, f"DROP SCHEMA IF EXISTS {quoted}")
+        run_alembic(migrations_database_url, "upgrade", "head")
+
+
+def test_offline_sql_for_0003_queries_nothing_and_keeps_the_plain_operator_class(
+    migrations_database_url: URL,
+) -> None:
+    # `alembic upgrade --sql` has no server to ask where pg_trgm lives, so it emits the
+    # unqualified operator class and none of the online-only catalogue queries.
+    config = alembic_config(migrations_database_url)
+    config.attributes["configure_logger"] = False
+    config.output_buffer = io.StringIO()
+
+    command.upgrade(config, "0002:0003", sql=True)
+
+    script = config.output_buffer.getvalue()
+    assert "CREATE EXTENSION IF NOT EXISTS pg_trgm" in script
+    assert "USING gin (name gin_trgm_ops)" in script
+    assert "USING gin (sku gin_trgm_ops)" in script
+    assert "pg_available_extensions" not in script
+    assert "pg_extension" not in script
 
 
 def _assert_failed_0003_left_0002(sync_engine: Engine) -> None:
