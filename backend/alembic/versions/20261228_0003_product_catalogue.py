@@ -46,6 +46,11 @@ depends_on: str | Sequence[str] | None = None
 
 PG_TRGM_AVAILABLE_SQL = "SELECT 1 FROM pg_available_extensions WHERE name = 'pg_trgm'"
 CREATE_PG_TRGM_SQL = "CREATE EXTENSION IF NOT EXISTS pg_trgm"
+# The schema pg_trgm is installed in, already quoted as an identifier by PostgreSQL itself.
+PG_TRGM_SCHEMA_SQL = (
+    "SELECT quote_ident(n.nspname) FROM pg_extension e "
+    "JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_trgm'"
+)
 INSUFFICIENT_PRIVILEGE = "42501"
 
 PG_TRGM_UNAVAILABLE_MESSAGE = (
@@ -67,11 +72,18 @@ class PgTrgmPrivilegeError(RuntimeError):
     """The migration role may not create the pg_trgm extension."""
 
 
-def _create_pg_trgm() -> None:
+def _create_pg_trgm() -> str:
+    """Make sure pg_trgm is installed; return its ``gin_trgm_ops`` operator class.
+
+    The operator class is qualified with the extension's schema, so the trigram indexes work
+    even when pg_trgm was installed earlier into a schema outside the search path.
+    """
     if context.is_offline_mode():
         # Generating SQL only (alembic upgrade --sql): there is no server to check.
         op.execute(CREATE_PG_TRGM_SQL)
-        return
+        # shortcut: offline SQL cannot ask where pg_trgm lives, so it relies on the search
+        # path, as an unqualified name does; run online when pg_trgm is outside it.
+        return "gin_trgm_ops"
     bind = op.get_bind()
     if bind.exec_driver_sql(PG_TRGM_AVAILABLE_SQL).scalar() is None:
         raise PgTrgmUnavailableError(PG_TRGM_UNAVAILABLE_MESSAGE)
@@ -81,10 +93,12 @@ def _create_pg_trgm() -> None:
         if getattr(exc.orig, "sqlstate", None) == INSUFFICIENT_PRIVILEGE:
             raise PgTrgmPrivilegeError(PG_TRGM_PRIVILEGE_MESSAGE) from exc
         raise
+    schema = bind.exec_driver_sql(PG_TRGM_SCHEMA_SQL).scalar_one()
+    return f"{schema}.gin_trgm_ops"
 
 
 def upgrade() -> None:
-    _create_pg_trgm()
+    trigram_ops = _create_pg_trgm()
 
     # Price domain (ADR 0007): rejects NaN/infinity and over-precise values instead of
     # rounding them. Allows negatives (future refunds); columns add their own ">= 0".
@@ -169,8 +183,8 @@ def upgrade() -> None:
     )
     op.execute("CREATE INDEX ix_products_name ON products (name)")
     op.execute("CREATE INDEX ix_products_category_id ON products (category_id)")
-    op.execute("CREATE INDEX ix_products_name_trgm ON products USING gin (name gin_trgm_ops)")
-    op.execute("CREATE INDEX ix_products_sku_trgm ON products USING gin (sku gin_trgm_ops)")
+    op.execute(f"CREATE INDEX ix_products_name_trgm ON products USING gin (name {trigram_ops})")
+    op.execute(f"CREATE INDEX ix_products_sku_trgm ON products USING gin (sku {trigram_ops})")
 
 
 def downgrade() -> None:
