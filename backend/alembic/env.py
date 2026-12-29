@@ -9,7 +9,8 @@ from sqlalchemy.engine import URL, Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 import app.modules.audit.models
-import app.modules.auth.models  # noqa: F401
+import app.modules.auth.models
+import app.modules.products.models  # noqa: F401
 from alembic import context
 from app.core.migrations import DATABASE_URL_ATTRIBUTE
 from app.shared.models import Base
