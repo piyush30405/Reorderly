@@ -97,6 +97,20 @@ def _create_pg_trgm() -> str:
     return f"{schema}.gin_trgm_ops"
 
 
+def _execute_raw(sql: str) -> None:
+    """Run DDL exactly as written, for SQL containing a looked-up (quoted) schema name.
+
+    ``op.execute`` parses ``:name`` as a bind parameter, even inside a quoted identifier such
+    as ``":probe"``. A plain ``exec_driver_sql`` still lets psycopg treat ``%`` as a
+    placeholder (``"%s"`` silently became ``"$1"``). With ``no_parameters`` the driver gets
+    the statement alone, so neither character is interpreted.
+    """
+    if context.is_offline_mode():
+        op.execute(sql)  # offline output never contains a looked-up schema name
+    else:
+        op.get_bind().exec_driver_sql(sql, execution_options={"no_parameters": True})
+
+
 def upgrade() -> None:
     trigram_ops = _create_pg_trgm()
 
@@ -183,8 +197,8 @@ def upgrade() -> None:
     )
     op.execute("CREATE INDEX ix_products_name ON products (name)")
     op.execute("CREATE INDEX ix_products_category_id ON products (category_id)")
-    op.execute(f"CREATE INDEX ix_products_name_trgm ON products USING gin (name {trigram_ops})")
-    op.execute(f"CREATE INDEX ix_products_sku_trgm ON products USING gin (sku {trigram_ops})")
+    _execute_raw(f"CREATE INDEX ix_products_name_trgm ON products USING gin (name {trigram_ops})")
+    _execute_raw(f"CREATE INDEX ix_products_sku_trgm ON products USING gin (sku {trigram_ops})")
 
 
 def downgrade() -> None:

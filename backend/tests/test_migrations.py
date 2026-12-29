@@ -392,21 +392,33 @@ _TRIGRAM_INDEX_OPCLASSES = text(
 )
 
 
-@pytest.mark.parametrize("schema", ["trgm_elsewhere", "Trgm Elsewhere"], ids=["plain", "quoted"])
+@pytest.mark.parametrize(
+    "schema",
+    ["trgm_elsewhere", "Trgm Elsewhere", ":probe", "trgm%s"],
+    ids=["plain", "quoted", "colon", "percent"],
+)
 def test_pg_trgm_outside_the_search_path_is_found_through_its_own_schema(
     migrations_database_url: URL, sync_engine: Engine, schema: str
 ) -> None:
     # Some managed databases already have pg_trgm in a dedicated schema. 0003 must find
     # gin_trgm_ops there instead of relying on the search path (PR #3 review, P2-1). The
-    # quoted name proves the schema identifier is quoted, not pasted in as written.
+    # quoted name proves the schema identifier is quoted, not pasted in as written; the
+    # colon name proves it is not parsed as a SQLAlchemy bind parameter (review P3-1), and
+    # the percent name that psycopg does not rewrite it as a placeholder.
     quoted = '"' + schema.replace('"', '""') + '"'
+
+    def ddl(conn: Connection, sql: str) -> None:
+        # Raw and parameterless, like the migration: text() would parse ":probe", and
+        # psycopg would rewrite "%s".
+        conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
+
     narrow_path = migrations_database_url.update_query_dict({"options": "-c search_path=public"})
     try:
         run_alembic(migrations_database_url, "downgrade", "0002")
         with sync_engine.begin() as conn:
-            conn.execute(text("DROP EXTENSION IF EXISTS pg_trgm"))
-            conn.execute(text(f"CREATE SCHEMA {quoted}"))
-            conn.execute(text(f"CREATE EXTENSION pg_trgm SCHEMA {quoted}"))
+            ddl(conn, "DROP EXTENSION IF EXISTS pg_trgm")
+            ddl(conn, f"CREATE SCHEMA {quoted}")
+            ddl(conn, f"CREATE EXTENSION pg_trgm SCHEMA {quoted}")
         narrow = create_engine(narrow_path)
         try:
             with narrow.connect() as conn:
@@ -428,8 +440,8 @@ def test_pg_trgm_outside_the_search_path_is_found_through_its_own_schema(
     finally:
         run_alembic(migrations_database_url, "downgrade", "0002")
         with sync_engine.begin() as conn:
-            conn.execute(text("DROP EXTENSION IF EXISTS pg_trgm"))
-            conn.execute(text(f"DROP SCHEMA IF EXISTS {quoted}"))
+            ddl(conn, "DROP EXTENSION IF EXISTS pg_trgm")
+            ddl(conn, f"DROP SCHEMA IF EXISTS {quoted}")
         run_alembic(migrations_database_url, "upgrade", "head")
 
 
