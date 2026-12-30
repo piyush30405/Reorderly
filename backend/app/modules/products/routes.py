@@ -7,7 +7,7 @@ re-checks them inside the transaction (§5.5).
 """
 
 import uuid
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, Query, status
 from pydantic import StringConstraints
@@ -29,6 +29,7 @@ from app.modules.products.schemas import (
 )
 from app.modules.products.service import SEARCH_MAX_LENGTH, ProductStatus
 from app.shared.pagination import Page, PaginationDep
+from app.shared.schemas import ErrorResponse
 from app.shared.text import SafeText
 
 AnyUser = Annotated[
@@ -36,13 +37,36 @@ AnyUser = Annotated[
 ]
 Owner = Annotated[AuthenticatedUser, Depends(require_roles(UserRole.OWNER))]
 
-_READ_ERRORS = {status.HTTP_401_UNAUTHORIZED: {"description": "Not signed in"}}
-_NOT_FOUND = {status.HTTP_404_NOT_FOUND: {"description": "No category has this id"}}
+
+# OpenAPI documentation of the error responses, all in the standard envelope (ADR 0005). It
+# documents what the handlers already return; it changes no behaviour. Declaring 422 here also
+# replaces FastAPI's default validation-error schema, which is not the shape this API sends.
+def _error(description: str) -> dict[str, Any]:
+    return {"model": ErrorResponse, "description": description}
+
+
+_READ_ERRORS = {
+    status.HTTP_401_UNAUTHORIZED: _error(
+        "Not signed in, or the access token is invalid or expired (unauthorized, token_expired)"
+    )
+}
+_INVALID = {
+    status.HTTP_422_UNPROCESSABLE_CONTENT: _error("The request is invalid (validation_error)")
+}
+_OWNER_ERRORS = {
+    status.HTTP_403_FORBIDDEN: _error("Signed in, but not an owner (forbidden)"),
+    status.HTTP_503_SERVICE_UNAVAILABLE: _error(
+        "A lock was not obtained in time; nothing changed, retry (service_unavailable)"
+    ),
+}
+_NOT_FOUND = {status.HTTP_404_NOT_FOUND: _error("No category has this id (not_found)")}
 _CHANGE_ERRORS = {
     **_READ_ERRORS,
-    status.HTTP_403_FORBIDDEN: {"description": "Only an owner can change categories"},
-    status.HTTP_409_CONFLICT: {"description": "Another category has this name, ignoring case"},
-    status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "A lock was not obtained in time"},
+    **_OWNER_ERRORS,
+    **_INVALID,
+    status.HTTP_409_CONFLICT: _error(
+        "Another category has this name, ignoring case (category_name_conflict)"
+    ),
 }
 
 categories_router = APIRouter(
@@ -56,7 +80,7 @@ async def list_categories(_: AnyUser, session: SessionDep) -> list[CategoryRead]
 
 
 @categories_router.get(
-    "/{category_id}", response_model=CategoryRead, responses=_READ_ERRORS | _NOT_FOUND
+    "/{category_id}", response_model=CategoryRead, responses=_READ_ERRORS | _NOT_FOUND | _INVALID
 )
 async def get_category(category_id: uuid.UUID, _: AnyUser, session: SessionDep) -> CategoryRead:
     return await categories.get_category(session, category_id)
@@ -80,14 +104,18 @@ async def update_category(
     )
 
 
-_PRODUCT_NOT_FOUND = {status.HTTP_404_NOT_FOUND: {"description": "No product has this id"}}
-_PRODUCT_CHANGE_ERRORS = {
-    **_READ_ERRORS,
-    status.HTTP_403_FORBIDDEN: {"description": "Only an owner can change products"},
-    status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "A lock was not obtained in time"},
+_PRODUCT_NOT_FOUND = {status.HTTP_404_NOT_FOUND: _error("No product has this id (not_found)")}
+_PRODUCT_INVALID = {
+    status.HTTP_422_UNPROCESSABLE_CONTENT: _error(
+        "The request is invalid (validation_error, invalid_price, invalid_quantity or "
+        "category_not_found)"
+    )
 }
+_PRODUCT_CHANGE_ERRORS = {**_READ_ERRORS, **_OWNER_ERRORS}
 _SKU_CONFLICT = {
-    status.HTTP_409_CONFLICT: {"description": "Another product, active or not, has this SKU"}
+    status.HTTP_409_CONFLICT: _error(
+        "Another product, active or not, has this SKU (sku_conflict, with its product_id)"
+    )
 }
 # Deactivate and reactivate take an optional body: {"reason": "..."} or nothing at all.
 OptionalStatusChange = Annotated[StatusChange | None, Body()]
@@ -105,7 +133,7 @@ SearchQuery = Annotated[
 
 
 # The two list routes come before "/{product_id}", which would otherwise take "search" as an id.
-@products_router.get("", response_model=Page[ProductRead], responses=_READ_ERRORS)
+@products_router.get("", response_model=Page[ProductRead], responses=_READ_ERRORS | _INVALID)
 async def list_products(
     _: AnyUser,
     session: SessionDep,
@@ -116,7 +144,7 @@ async def list_products(
     return await service.list_products(session, page=page, status=status, category_id=category_id)
 
 
-@products_router.get("/search", response_model=Page[ProductRead], responses=_READ_ERRORS)
+@products_router.get("/search", response_model=Page[ProductRead], responses=_READ_ERRORS | _INVALID)
 async def search_products(
     q: SearchQuery,
     _: AnyUser,
@@ -131,14 +159,16 @@ async def search_products(
     "",
     response_model=ProductRead,
     status_code=status.HTTP_201_CREATED,
-    responses=_PRODUCT_CHANGE_ERRORS | _SKU_CONFLICT,
+    responses=_PRODUCT_CHANGE_ERRORS | _SKU_CONFLICT | _PRODUCT_INVALID,
 )
 async def create_product(body: ProductCreate, owner: Owner, session: SessionDep) -> ProductRead:
     return await service.create_product(session, actor_id=owner.id, body=body)
 
 
 @products_router.get(
-    "/{product_id}", response_model=ProductRead, responses=_READ_ERRORS | _PRODUCT_NOT_FOUND
+    "/{product_id}",
+    response_model=ProductRead,
+    responses=_READ_ERRORS | _PRODUCT_NOT_FOUND | _INVALID,
 )
 async def get_product(product_id: uuid.UUID, _: AnyUser, session: SessionDep) -> ProductRead:
     return await service.get_product(session, product_id)
@@ -147,7 +177,7 @@ async def get_product(product_id: uuid.UUID, _: AnyUser, session: SessionDep) ->
 @products_router.patch(
     "/{product_id}",
     response_model=ProductRead,
-    responses=_PRODUCT_CHANGE_ERRORS | _SKU_CONFLICT | _PRODUCT_NOT_FOUND,
+    responses=_PRODUCT_CHANGE_ERRORS | _SKU_CONFLICT | _PRODUCT_NOT_FOUND | _PRODUCT_INVALID,
 )
 async def update_product(
     product_id: uuid.UUID, body: ProductUpdate, owner: Owner, session: SessionDep
@@ -160,7 +190,7 @@ async def update_product(
 @products_router.post(
     "/{product_id}/deactivate",
     response_model=ProductRead,
-    responses=_PRODUCT_CHANGE_ERRORS | _PRODUCT_NOT_FOUND,
+    responses=_PRODUCT_CHANGE_ERRORS | _PRODUCT_NOT_FOUND | _INVALID,
 )
 async def deactivate_product(
     product_id: uuid.UUID, owner: Owner, session: SessionDep, body: OptionalStatusChange = None
@@ -177,7 +207,7 @@ async def deactivate_product(
 @products_router.post(
     "/{product_id}/reactivate",
     response_model=ProductRead,
-    responses=_PRODUCT_CHANGE_ERRORS | _PRODUCT_NOT_FOUND,
+    responses=_PRODUCT_CHANGE_ERRORS | _PRODUCT_NOT_FOUND | _INVALID,
 )
 async def reactivate_product(
     product_id: uuid.UUID, owner: Owner, session: SessionDep, body: OptionalStatusChange = None
