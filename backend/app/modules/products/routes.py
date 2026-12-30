@@ -9,7 +9,8 @@ re-checks them inside the transaction (§5.5).
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, status
+from fastapi import APIRouter, Body, Depends, Query, status
+from pydantic import StringConstraints
 
 from app.core.database import SessionDep
 from app.core.json_body import DecimalJSONRoute
@@ -26,6 +27,9 @@ from app.modules.products.schemas import (
     ProductUpdate,
     StatusChange,
 )
+from app.modules.products.service import SEARCH_MAX_LENGTH, ProductStatus
+from app.shared.pagination import Page, PaginationDep
+from app.shared.text import SafeText
 
 AnyUser = Annotated[
     AuthenticatedUser, Depends(require_roles(UserRole.OWNER, UserRole.INVENTORY_STAFF))
@@ -89,6 +93,38 @@ _SKU_CONFLICT = {
 OptionalStatusChange = Annotated[StatusChange | None, Body()]
 
 products_router = APIRouter(prefix="/products", tags=["products"], route_class=DecimalJSONRoute)
+
+StatusQuery = Annotated[ProductStatus, Query()]
+# Trimmed first, then 1..200 characters; NUL and lone surrogates are a 422, not a 500.
+SearchQuery = Annotated[
+    str,
+    Query(),
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=SEARCH_MAX_LENGTH),
+    *SafeText.__metadata__,
+]
+
+
+# The two list routes come before "/{product_id}", which would otherwise take "search" as an id.
+@products_router.get("", response_model=Page[ProductRead], responses=_READ_ERRORS)
+async def list_products(
+    _: AnyUser,
+    session: SessionDep,
+    page: PaginationDep,
+    status: StatusQuery = "active",
+    category_id: Annotated[uuid.UUID | None, Query()] = None,
+) -> Page[ProductRead]:
+    return await service.list_products(session, page=page, status=status, category_id=category_id)
+
+
+@products_router.get("/search", response_model=Page[ProductRead], responses=_READ_ERRORS)
+async def search_products(
+    q: SearchQuery,
+    _: AnyUser,
+    session: SessionDep,
+    page: PaginationDep,
+    status: StatusQuery = "active",
+) -> Page[ProductRead]:
+    return await service.search_products(session, q=q, page=page, status=status)
 
 
 @products_router.post(
