@@ -27,6 +27,9 @@ class Database:
             # Keep bound parameters (password hashes, emails, IPs) out of error messages
             # and therefore out of the logs.
             hide_parameters=True,
+            # Pinned, not left to the server default: the owner re-check and other locked
+            # re-reads must see rows committed while they waited (ADR 0006 "Lock strategy").
+            isolation_level="READ COMMITTED",
             pool_size=settings.database_pool_size,
             pool_pre_ping=True,
             connect_args={"connect_timeout": settings.database_connect_timeout_seconds},
