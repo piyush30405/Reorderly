@@ -33,12 +33,20 @@ Phase 1 delivered the running skeleton. Phase 2 has so far added, in the backend
   refresh tokens, login attempts, audit log; the refresh-token tables are not used yet);
 - sign-in (`POST /api/v1/auth/login`) with short-lived access tokens, `GET /api/v1/auth/me`,
   and role checks that re-read the user from the database on every request;
-- an audit log of authentication events;
-- the `create-owner` command for the first owner account (see "First-time setup" below).
+- an audit log of authentication and catalogue changes;
+- the `create-owner` command for the first owner account (see "First-time setup" below);
+- the product catalogue (migration `0003`: categories seeded with the SRS expiry warning
+  windows, products, and `pg_trgm` search indexes) and its API: categories
+  (`/api/v1/categories`; owners create and edit, everyone signed in reads), products
+  (`/api/v1/products`: create, view, edit, deactivate and reactivate, with SKUs kept reserved;
+  owners only for changes), product listing with status and category filters, and search by
+  name or SKU (`/api/v1/products/search`), paginated;
+- read-only store settings (`GET /api/v1/settings/store`: timezone, currency and display
+  locale).
 
-Not built yet: session refresh and logout, user management, the product catalogue, and the
-web sign-in page. Every navigation page in the UI is still an explicit "Not implemented yet"
-placeholder.
+Not built yet: session refresh and logout, user management, and the web sign-in, Products and
+Settings pages. Every navigation page in the UI is still an explicit "Not implemented yet"
+placeholder. The API is documented at `/api/v1/docs`.
 
 ## Stack
 
