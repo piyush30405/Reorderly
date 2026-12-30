@@ -16,7 +16,7 @@ from app.core.migrations import expected_head_revisions
 from app.core.security import warm_up_password_hashing
 from app.modules.auth.routes import router as auth_router
 from app.modules.health.routes import router as health_router
-from app.modules.products.routes import categories_router
+from app.modules.products.routes import categories_router, products_router
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +69,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health_router, prefix=settings.api_v1_prefix)
     app.include_router(auth_router, prefix=settings.api_v1_prefix)
     app.include_router(categories_router, prefix=settings.api_v1_prefix)
+    app.include_router(products_router, prefix=settings.api_v1_prefix)
     return app
 
 
