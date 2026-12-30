@@ -23,6 +23,7 @@ from app.modules.products.models import (
     ProductCategory,
 )
 from app.shared.quantities import UNIT_DECIMAL_PLACES, QuantityUnit
+from tests.catalogue_support import SRS_DEFAULT_WINDOWS, category_id, create_product
 
 CHECK_VIOLATION = "23514"
 UNIQUE_VIOLATION = "23505"
@@ -31,61 +32,24 @@ NOT_NULL_VIOLATION = "23502"
 NUMERIC_OUT_OF_RANGE = "22003"
 STRING_TOO_LONG = "22001"
 
-SRS_DEFAULT_WINDOWS = {
-    "Dairy": 2,
-    "Bakery": 1,
-    "Fruits and vegetables": 2,
-    "Packaged food": 7,
-    "Frozen food": 14,
-    "Other": 7,
-}
 
-_INSERT_PRODUCT = text(
-    "INSERT INTO products (category_id, sku, name, unit, selling_price, cost_price, "
-    "reorder_level, is_active) "
-    "VALUES (:category_id, :sku, :name, :unit, CAST(:selling_price AS numeric), "
-    "CAST(:cost_price AS numeric), CAST(:reorder_level AS numeric), :is_active) "
-    "RETURNING id"
-)
-
-
-def _category_id(engine: Engine, name: str = "Dairy") -> uuid.UUID:
-    with engine.connect() as conn:
-        return conn.execute(
-            text("SELECT id FROM product_categories WHERE name = :name"), {"name": name}
-        ).scalar_one()
-
-
-def _product(engine: Engine, **overrides: Any) -> dict[str, Any]:
-    """A valid product row; numbers are strings, cast to numeric by PostgreSQL itself."""
-    values: dict[str, Any] = {
-        "category_id": _category_id(engine),
-        "sku": "MILK-1L",
-        "name": "Milk 1 L",
-        "unit": "PIECE",
-        "selling_price": "60.00",
-        "cost_price": "50.00",
-        "reorder_level": "0",
-        "is_active": True,
-    }
-    return values | overrides
-
-
-def _insert(engine: Engine, **overrides: Any) -> uuid.UUID:
-    with engine.begin() as conn:
-        return conn.execute(_INSERT_PRODUCT, _product(engine, **overrides)).scalar_one()
+def _identify(error: DBAPIError) -> tuple[str, str | None]:
+    """(SQLSTATE, constraint name) of a PostgreSQL error."""
+    return error.orig.sqlstate, error.orig.diag.constraint_name
 
 
 def _rejection(engine: Engine, statement: Any, params: dict[str, Any]) -> tuple[str, str | None]:
     """(SQLSTATE, constraint name) of the error the statement raises; nothing is committed."""
     with pytest.raises(DBAPIError) as caught, engine.begin() as conn:
         conn.execute(statement, params)
-    orig = caught.value.orig
-    return orig.sqlstate, orig.diag.constraint_name
+    return _identify(caught.value)
 
 
 def _product_rejection(engine: Engine, **overrides: Any) -> tuple[str, str | None]:
-    return _rejection(engine, _INSERT_PRODUCT, _product(engine, **overrides))
+    """(SQLSTATE, constraint name) of inserting a product; the insert is rolled back."""
+    with pytest.raises(DBAPIError) as caught:
+        create_product(engine, **overrides)
+    return _identify(caught.value)
 
 
 def _stored(engine: Engine, product_id: uuid.UUID, column: str) -> Any:
@@ -146,7 +110,7 @@ def test_a_negative_price_is_rejected_by_the_column_check(data_engine: Engine, c
 def test_valid_prices_are_stored_exactly(
     data_engine: Engine, column: str, value: str, stored: Decimal
 ) -> None:
-    product_id = _insert(data_engine, **{column: value})
+    product_id = create_product(data_engine, **{column: value})
 
     result = _stored(data_engine, product_id, column)
     assert isinstance(result, Decimal)
@@ -207,7 +171,7 @@ def test_out_of_range_reorder_levels_are_rejected_by_the_column_type(
 def test_valid_reorder_levels_are_accepted(
     data_engine: Engine, unit: str, value: str, stored: Decimal
 ) -> None:
-    product_id = _insert(data_engine, unit=unit, reorder_level=value)
+    product_id = create_product(data_engine, unit=unit, reorder_level=value)
 
     assert _stored(data_engine, product_id, "reorder_level") == stored
 
@@ -222,7 +186,7 @@ def test_an_unknown_unit_is_rejected(data_engine: Engine, unit: str) -> None:
 
 @pytest.mark.parametrize("unit", PRODUCT_UNITS)
 def test_every_allowed_unit_is_accepted(data_engine: Engine, unit: str) -> None:
-    _insert(data_engine, unit=unit, sku=f"SKU-{unit}")
+    create_product(data_engine, unit=unit, sku=f"SKU-{unit}")
 
 
 # --- SKU format: ck_products_sku_format (M7 review finding P2-1) -------------------------------
@@ -261,7 +225,7 @@ _INVALID_SKUS = {
 
 @pytest.mark.parametrize("sku", _VALID_SKUS.values(), ids=_VALID_SKUS.keys())
 def test_a_normalised_sku_is_accepted_and_stored_unchanged(data_engine: Engine, sku: str) -> None:
-    product_id = _insert(data_engine, sku=sku)
+    product_id = create_product(data_engine, sku=sku)
 
     assert _stored(data_engine, product_id, "sku") == sku
 
@@ -292,7 +256,7 @@ def test_the_sku_pattern_itself_allows_1_to_64_characters(data_engine: Engine) -
 
 
 def test_case_variants_of_one_sku_cannot_coexist(data_engine: Engine) -> None:
-    _insert(data_engine, sku="MILK-1L")
+    create_product(data_engine, sku="MILK-1L")
 
     # The lower-case and padded spellings are refused by the format check, so the only way
     # to write this SKU again is the exact normalised form, which the unique key refuses.
@@ -322,7 +286,7 @@ def test_a_blank_product_name_is_rejected(data_engine: Engine, name: str) -> Non
 def test_the_sku_is_unique_even_against_an_inactive_product(
     data_engine: Engine, first_is_active: bool
 ) -> None:
-    _insert(data_engine, is_active=first_is_active)
+    create_product(data_engine, is_active=first_is_active)
 
     assert _product_rejection(data_engine, name="Another product") == (
         UNIQUE_VIOLATION,
@@ -337,8 +301,25 @@ def test_a_product_needs_an_existing_category(data_engine: Engine) -> None:
     )
 
 
+def test_an_omitted_category_defaults_to_dairy_in_the_test_helper(data_engine: Engine) -> None:
+    product_id = create_product(data_engine)
+
+    assert _stored(data_engine, product_id, "category_id") == category_id(data_engine, "Dairy")
+
+
+def test_an_explicit_null_category_reaches_postgresql_and_is_rejected(data_engine: Engine) -> None:
+    # The helper must not swap an explicit None for the default category.
+    with pytest.raises(DBAPIError) as caught:
+        create_product(data_engine, category_id=None)
+
+    assert _identify(caught.value) == (NOT_NULL_VIOLATION, None)
+    assert caught.value.orig.diag.column_name == "category_id"
+    with data_engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM products")).scalar_one() == 0
+
+
 def test_a_category_with_products_cannot_be_deleted(data_engine: Engine) -> None:
-    _insert(data_engine)
+    create_product(data_engine)
 
     assert _rejection(
         data_engine,
@@ -356,7 +337,7 @@ def test_defaults_for_a_new_product(data_engine: Engine) -> None:
                     "cost_price) VALUES (:category, 'BREAD-1', 'Bread', 'PIECE', 40, 30) "
                     "RETURNING reorder_level, is_active, description, created_at, updated_at"
                 ),
-                {"category": _category_id(data_engine, "Bakery")},
+                {"category": category_id(data_engine, "Bakery")},
             )
             .mappings()
             .one()

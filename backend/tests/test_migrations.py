@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from alembic import command
 from app.core.migrations import BACKEND_ROOT, alembic_config, expected_head_revisions
+from tests.catalogue_support import SRS_DEFAULT_WINDOWS
 from tests.conftest import run_alembic
 
 # Everything revision 0002 creates, apart from constraints (which live on the tables).
@@ -224,16 +225,6 @@ def _seeded_categories(engine: Engine) -> dict[str, int]:
     with engine.connect() as conn:
         rows = conn.execute(text("SELECT name, expiry_warning_days FROM product_categories"))
         return {name: days for name, days in rows}
-
-
-SRS_DEFAULT_WINDOWS = {
-    "Dairy": 2,
-    "Bakery": 1,
-    "Fruits and vegetables": 2,
-    "Packaged food": 7,
-    "Frozen food": 14,
-    "Other": 7,
-}
 
 
 def test_upgrade_from_0001_to_0002(migrations_database_url: URL, sync_engine: Engine) -> None:

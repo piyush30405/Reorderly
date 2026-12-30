@@ -38,6 +38,8 @@ FRACTIONAL_UNITS = ("KG", "LITRE")
 # A normalised SKU: 1-64 characters from A-Z 0-9 . _ - (specification 4 "Field rules").
 # PostgreSQL regular expression for ck_products_sku_format; case-sensitive.
 SKU_PATTERN = "^[A-Z0-9._-]{1,64}$"
+# The one wording of that rule, used by the request schema and the database-error backstop.
+SKU_FORMAT_MESSAGE = "SKU must be 1-64 characters from A-Z, 0-9, '.', '_' and '-'"
 
 
 def _sql_list(values: tuple[str, ...]) -> str:
